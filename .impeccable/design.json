@@ -1,0 +1,373 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-01T13:51:59Z",
+  "title": "Design System: AeroFile Linux Desktop",
+  "extensions": {
+    "colorMeta": {
+      "canvas": {
+        "role": "neutral",
+        "displayName": "Canvas",
+        "tonalRamp": [
+          "oklch(15% 0.0095 277.0)",
+          "oklch(27% 0.0154 277.0)",
+          "oklch(39% 0.0213 277.0)",
+          "oklch(51% 0.0237 277.0)",
+          "oklch(63% 0.0237 277.0)",
+          "oklch(75% 0.0196 277.0)",
+          "oklch(87% 0.0130 277.0)",
+          "oklch(95% 0.0059 277.0)"
+        ]
+      },
+      "rail": {
+        "role": "neutral",
+        "displayName": "Navigation rail",
+        "tonalRamp": [
+          "oklch(15% 0.0088 276.3)",
+          "oklch(27% 0.0144 276.3)",
+          "oklch(39% 0.0199 276.3)",
+          "oklch(51% 0.0221 276.3)",
+          "oklch(63% 0.0221 276.3)",
+          "oklch(75% 0.0183 276.3)",
+          "oklch(87% 0.0121 276.3)",
+          "oklch(95% 0.0055 276.3)"
+        ]
+      },
+      "panel": {
+        "role": "neutral",
+        "displayName": "Card surface",
+        "tonalRamp": [
+          "oklch(15% 0.0114 275.5)",
+          "oklch(27% 0.0186 275.5)",
+          "oklch(39% 0.0257 275.5)",
+          "oklch(51% 0.0285 275.5)",
+          "oklch(63% 0.0285 275.5)",
+          "oklch(75% 0.0237 275.5)",
+          "oklch(87% 0.0157 275.5)",
+          "oklch(95% 0.0071 275.5)"
+        ]
+      },
+      "control": {
+        "role": "neutral",
+        "displayName": "Control surface",
+        "tonalRamp": [
+          "oklch(15% 0.0119 273.6)",
+          "oklch(27% 0.0193 273.6)",
+          "oklch(39% 0.0267 273.6)",
+          "oklch(51% 0.0297 273.6)",
+          "oklch(63% 0.0297 273.6)",
+          "oklch(75% 0.0246 273.6)",
+          "oklch(87% 0.0163 273.6)",
+          "oklch(95% 0.0074 273.6)"
+        ]
+      },
+      "field": {
+        "role": "neutral",
+        "displayName": "Address field",
+        "tonalRamp": [
+          "oklch(15% 0.0000 0.0)",
+          "oklch(27% 0.0000 0.0)",
+          "oklch(39% 0.0000 0.0)",
+          "oklch(51% 0.0000 0.0)",
+          "oklch(63% 0.0000 0.0)",
+          "oklch(75% 0.0000 0.0)",
+          "oklch(87% 0.0000 0.0)",
+          "oklch(95% 0.0000 0.0)"
+        ]
+      },
+      "border": {
+        "role": "neutral",
+        "displayName": "Surface border",
+        "tonalRamp": [
+          "oklch(15% 0.0149 272.1)",
+          "oklch(27% 0.0242 272.1)",
+          "oklch(39% 0.0335 272.1)",
+          "oklch(51% 0.0373 272.1)",
+          "oklch(63% 0.0373 272.1)",
+          "oklch(75% 0.0309 272.1)",
+          "oklch(87% 0.0205 272.1)",
+          "oklch(95% 0.0093 272.1)"
+        ]
+      },
+      "text": {
+        "role": "neutral",
+        "displayName": "Interface text",
+        "tonalRamp": [
+          "oklch(15% 0.0146 272.1)",
+          "oklch(27% 0.0238 272.1)",
+          "oklch(39% 0.0329 272.1)",
+          "oklch(51% 0.0366 272.1)",
+          "oklch(63% 0.0366 272.1)",
+          "oklch(75% 0.0304 272.1)",
+          "oklch(87% 0.0201 272.1)",
+          "oklch(95% 0.0091 272.1)"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Secondary text",
+        "tonalRamp": [
+          "oklch(15% 0.0153 271.9)",
+          "oklch(27% 0.0248 271.9)",
+          "oklch(39% 0.0344 271.9)",
+          "oklch(51% 0.0382 271.9)",
+          "oklch(63% 0.0382 271.9)",
+          "oklch(75% 0.0317 271.9)",
+          "oklch(87% 0.0210 271.9)",
+          "oklch(95% 0.0095 271.9)"
+        ]
+      },
+      "primary": {
+        "role": "primary",
+        "displayName": "Periwinkle",
+        "tonalRamp": [
+          "oklch(15% 0.0498 266.3)",
+          "oklch(27% 0.0809 266.3)",
+          "oklch(39% 0.1121 266.3)",
+          "oklch(51% 0.1245 266.3)",
+          "oklch(63% 0.1245 266.3)",
+          "oklch(75% 0.1033 266.3)",
+          "oklch(87% 0.0685 266.3)",
+          "oklch(95% 0.0311 266.3)"
+        ]
+      },
+      "focus": {
+        "role": "secondary",
+        "displayName": "Cyan focus",
+        "tonalRamp": [
+          "oklch(15% 0.0420 235.7)",
+          "oklch(27% 0.0683 235.7)",
+          "oklch(39% 0.0946 235.7)",
+          "oklch(51% 0.1051 235.7)",
+          "oklch(63% 0.1051 235.7)",
+          "oklch(75% 0.0872 235.7)",
+          "oklch(87% 0.0578 235.7)",
+          "oklch(95% 0.0263 235.7)"
+        ]
+      },
+      "selected": {
+        "role": "secondary",
+        "displayName": "Selected blue",
+        "tonalRamp": [
+          "oklch(15% 0.0188 260.8)",
+          "oklch(27% 0.0306 260.8)",
+          "oklch(39% 0.0424 260.8)",
+          "oklch(51% 0.0471 260.8)",
+          "oklch(63% 0.0471 260.8)",
+          "oklch(75% 0.0391 260.8)",
+          "oklch(87% 0.0259 260.8)",
+          "oklch(95% 0.0118 260.8)"
+        ]
+      },
+      "success": {
+        "role": "tertiary",
+        "displayName": "Verified green",
+        "tonalRamp": [
+          "oklch(15% 0.0274 154.6)",
+          "oklch(27% 0.0445 154.6)",
+          "oklch(39% 0.0616 154.6)",
+          "oklch(51% 0.0684 154.6)",
+          "oklch(63% 0.0684 154.6)",
+          "oklch(75% 0.0568 154.6)",
+          "oklch(87% 0.0376 154.6)",
+          "oklch(95% 0.0171 154.6)"
+        ]
+      },
+      "attention": {
+        "role": "tertiary",
+        "displayName": "Attention amber",
+        "tonalRamp": [
+          "oklch(15% 0.0423 75.4)",
+          "oklch(27% 0.0687 75.4)",
+          "oklch(39% 0.0951 75.4)",
+          "oklch(51% 0.1057 75.4)",
+          "oklch(63% 0.1057 75.4)",
+          "oklch(75% 0.0877 75.4)",
+          "oklch(87% 0.0581 75.4)",
+          "oklch(95% 0.0264 75.4)"
+        ]
+      },
+      "error": {
+        "role": "tertiary",
+        "displayName": "Error rose",
+        "tonalRamp": [
+          "oklch(15% 0.0472 13.6)",
+          "oklch(27% 0.0767 13.6)",
+          "oklch(39% 0.1062 13.6)",
+          "oklch(51% 0.1180 13.6)",
+          "oklch(63% 0.1180 13.6)",
+          "oklch(75% 0.0980 13.6)",
+          "oklch(87% 0.0649 13.6)",
+          "oklch(95% 0.0295 13.6)"
+        ]
+      },
+      "drop-surface": {
+        "role": "secondary",
+        "displayName": "File chooser blue",
+        "tonalRamp": [
+          "oklch(15% 0.0190 265.6)",
+          "oklch(27% 0.0309 265.6)",
+          "oklch(39% 0.0428 265.6)",
+          "oklch(51% 0.0475 265.6)",
+          "oklch(63% 0.0475 265.6)",
+          "oklch(75% 0.0395 265.6)",
+          "oklch(87% 0.0261 265.6)",
+          "oklch(95% 0.0119 265.6)"
+        ]
+      },
+      "contours": {
+        "role": "secondary",
+        "displayName": "File contour lines",
+        "tonalRamp": [
+          "oklch(15% 0.0234 263.6)",
+          "oklch(27% 0.0380 263.6)",
+          "oklch(39% 0.0526 263.6)",
+          "oklch(51% 0.0585 263.6)",
+          "oklch(63% 0.0585 263.6)",
+          "oklch(75% 0.0485 263.6)",
+          "oklch(87% 0.0322 263.6)",
+          "oklch(95% 0.0146 263.6)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Destination title",
+        "purpose": "Names the current destination."
+      },
+      "display-compact": {
+        "displayName": "Compact destination title",
+        "purpose": "Names the current destination when the shell uses the bottom bar."
+      },
+      "title": {
+        "displayName": "Card title",
+        "purpose": "Names a card or the connection dialog."
+      },
+      "filename": {
+        "displayName": "Filename",
+        "purpose": "Identifies the selected or saved file."
+      },
+      "body": {
+        "displayName": "Interface text",
+        "purpose": "Carries labels, notes and transfer details."
+      },
+      "action": {
+        "displayName": "Primary action",
+        "purpose": "Labels filled action buttons."
+      },
+      "compact-label": {
+        "displayName": "Compact navigation",
+        "purpose": "Labels the four destinations in the bottom bar."
+      }
+    },
+    "breakpoints": [
+      {
+        "name": "workspace-bottom-nav",
+        "value": "590px"
+      },
+      {
+        "name": "workspace-wide-rail",
+        "value": "950px"
+      },
+      {
+        "name": "send-card-pair-content",
+        "value": "490px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Starts the main action for the current card.",
+      "html": "<button class=\"ds-primary\">Browse files…</button>",
+      "css": ".ds-primary { font-family: 'JetBrains Mono Nerd Font', monospace; font-size: 13px; min-height: 36px; padding: 6px 11px; border: 1px solid #373D52; border-radius: 8px; background: #8BADFF; color: #151722; font-weight: 700 }\n.ds-primary:hover:not(:disabled), .ds-primary:focus-visible, .ds-primary:active:not(:disabled) { border-color: #7DCFFF }"
+    },
+    {
+      "name": "Secondary button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Opens the connection dialog from the Send to card.",
+      "html": "<button class=\"ds-secondary\">Enter invitation…</button>",
+      "css": ".ds-secondary { font-family: 'JetBrains Mono Nerd Font', monospace; font-size: 13px; min-height: 36px; padding: 6px 11px; border: 1px solid #373D52; border-radius: 8px; background: #282C3C; color: #D7DFF9 }\n.ds-secondary:hover, .ds-secondary:focus-visible, .ds-secondary:active { background-color: #25334B; border-color: #7DCFFF }"
+    },
+    {
+      "name": "Address or invitation field",
+      "kind": "input",
+      "refersTo": "connect-field",
+      "description": "Accepts an address or an invitation in the centered connection dialog.",
+      "html": "<label class=\"ds-field-label\">Address or invitation<input class=\"ds-field\" type=\"text\" placeholder=\"IP:port or aerofile:// invitation\"></label>",
+      "css": ".ds-field-label { font-family: 'JetBrains Mono Nerd Font', monospace; font-size: 13px; color: #D7DFF9; display: grid; gap: 12px; padding: 6px; background: #202332 }\n.ds-field { font-family: 'JetBrains Mono Nerd Font', monospace; font-size: 13px; color: #D7DFF9; background: #0A0A0A; border: 1px solid #373D52; border-radius: 8px; padding: 2px 4px }\n.ds-field:hover, .ds-field:focus-visible { border-color: #7DCFFF }\n.ds-field::selection { background: #25334B }"
+    },
+    {
+      "name": "Navigation rail",
+      "kind": "nav",
+      "refersTo": "navigation",
+      "description": "Keeps all four destinations visible alongside the workspace.",
+      "html": "<nav class=\"ds-rail\" aria-label=\"AeroFile\"><button class=\"ds-rail-link\" aria-current=\"page\">Send</button><button class=\"ds-rail-link\">Receive</button><button class=\"ds-rail-link\">Transfers</button><button class=\"ds-rail-link\">Settings</button></nav>",
+      "css": ".ds-rail { background: #151722; padding: 16px; display: grid; gap: 6px }\n.ds-rail-link { font-family: 'JetBrains Mono Nerd Font', monospace; font-size: 13px; width: 100%; height: 42px; text-align: left; padding: 6px 11px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: #ABB3CD }\n.ds-rail-link[aria-current=\"page\"] { background: #25334B; color: #7DCFFF }\n.ds-rail-link:hover, .ds-rail-link:focus-visible { background-color: #25334B; border-color: #7DCFFF }"
+    },
+    {
+      "name": "Status card",
+      "kind": "card",
+      "refersTo": "card",
+      "description": "Groups the status and controls for one task.",
+      "html": "<section class=\"ds-card\"><h3 class=\"ds-card-title\">Incoming requests</h3><p class=\"ds-card-note\">No pending requests.</p></section>",
+      "css": ".ds-card { font-family: 'JetBrains Mono Nerd Font', monospace; font-size: 13px; color: #D7DFF9; background-color: #202332; border: 1px solid #373D52; border-radius: 14px; padding: 16px }\n.ds-card-title { font-size: 18px; font-weight: 700; margin: 0 0 10px }\n.ds-card-note { color: #ABB3CD; margin: 0 }\n@media (width < 590px) {\n  .ds-card { padding: 12px; }\n  .ds-card-title { margin-bottom: 7px; }\n}"
+    },
+    {
+      "name": "Device row",
+      "kind": "custom",
+      "refersTo": "device-row-selected",
+      "description": "Shows the selected device using a full-width row.",
+      "html": "<section class=\"ds-device-list\"><button class=\"ds-device\" aria-pressed=\"true\">Nearby device</button></section>",
+      "css": ".ds-device-list { font-family: 'JetBrains Mono Nerd Font', monospace; font-size: 13px; color: #D7DFF9; background-color: #202332; border: 1px solid #373D52; border-radius: 14px; padding: 16px }\n.ds-device { font-family: 'JetBrains Mono Nerd Font', monospace; font-size: 13px; width: 100%; height: 40px; color: #D7DFF9; background: transparent; border: 1px solid transparent; border-radius: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }\n.ds-device[aria-pressed=\"true\"] { background: #25334B; color: #7DCFFF }\n.ds-device:hover, .ds-device:focus-visible { background-color: #25334B; border-color: #7DCFFF }"
+    },
+    {
+      "name": "File chooser",
+      "kind": "card",
+      "refersTo": "file-drop",
+      "description": "Uses clipped contour lines to identify the file surface.",
+      "html": "<section class=\"ds-drop\"><h3 class=\"ds-drop-title\">Choose a file</h3><p class=\"ds-drop-note\">Drop a file here or browse your device.</p><button class=\"ds-drop-button\">Browse files…</button></section>",
+      "css": ".ds-drop { font-family: 'JetBrains Mono Nerd Font', monospace; font-size: 13px; color: #D7DFF9; background-color: #202332; border: 1px solid #373D52; border-radius: 14px; padding: 16px; background-color: #26314A; min-height: 154px; position: relative; overflow: hidden }\n.ds-drop::before { content: \"\"; position: absolute; top: 16px; right: 16px; bottom: 16px; left: calc(50% - 30px); pointer-events: none; background: radial-gradient(circle at calc(100% + 48px) calc(100% + 26px), transparent 65px, #354565 65px 66px, transparent 66px 89px, #354565 89px 90px, transparent 90px 113px, #354565 113px 114px, transparent 114px 137px, #354565 137px 138px, transparent 138px 161px, #354565 161px 162px, transparent 162px) }\n.ds-drop-title { font-size: 18px; font-weight: 700; margin: 0 0 10px; position: relative }\n.ds-drop-note { color: #ABB3CD; margin: 0; margin-bottom: 10px; position: relative }\n.ds-drop-button { font-family: 'JetBrains Mono Nerd Font', monospace; font-size: 13px; min-height: 36px; padding: 6px 11px; border: 1px solid #373D52; border-radius: 8px; background: #8BADFF; color: #151722; font-weight: 700; position: relative }\n.ds-drop-button:hover, .ds-drop-button:focus-visible { border-color: #7DCFFF }\n@media (width < 590px) {\n  .ds-drop { min-height: 96px; padding: 12px; }\n  .ds-drop::before { top: 12px; right: 12px; bottom: 12px; }\n  .ds-drop-title, .ds-drop-note { margin-bottom: 7px; }\n}"
+    },
+    {
+      "name": "Manual connection dialog",
+      "kind": "custom",
+      "refersTo": "connect-dialog",
+      "description": "Centers the connection field, inline feedback and actions over the workspace.",
+      "html": "<div class=\"ds-connect-scrim\"><section class=\"ds-connect\" aria-labelledby=\"ds-connect-title\"><h3 class=\"ds-connect-title\" id=\"ds-connect-title\">Connect to a device</h3><label class=\"ds-connect-label\">Address or invitation<input class=\"ds-connect-field\" type=\"text\" placeholder=\"IP:port or aerofile:// invitation\"></label><div class=\"ds-connect-actions\"><button class=\"ds-connect-primary\" disabled>Use device</button><button class=\"ds-connect-cancel\">Cancel</button></div></section></div>",
+      "css": ".ds-connect-scrim { background: rgba(0, 0, 0, 0.3922); display: grid; justify-items: center; padding: 24px; }\n.ds-connect { box-sizing: content-box; width: min(430px, 100% - 38px); display: grid; gap: 12px; font-family: 'JetBrains Mono Nerd Font', monospace; font-size: 13px; color: #D7DFF9; background: #202332; border: 1px solid #373D52; border-radius: 14px; padding: 18px; }\n.ds-connect-title { margin: 0; font-size: 18px; font-weight: 700; }\n.ds-connect-label { display: grid; gap: 12px; }\n.ds-connect-field { font-family: inherit; font-size: 13px; color: #D7DFF9; background: #0A0A0A; border: 1px solid #373D52; border-radius: 8px; padding: 2px 4px; }\n.ds-connect-actions { display: flex; flex-wrap: wrap; gap: 12px 16px; }\n.ds-connect-primary, .ds-connect-cancel { font-family: inherit; font-size: 13px; min-height: 36px; border: 1px solid #373D52; border-radius: 8px; padding: 6px 11px; }\n.ds-connect-primary { background: #8BADFF; color: #151722; font-weight: 700; }\n.ds-connect-primary:disabled { opacity: 0.5; }\n.ds-connect-cancel { background: #282C3C; color: #D7DFF9; }\n.ds-connect-cancel:hover, .ds-connect-cancel:active { background: #25334B; border-color: #7DCFFF; }\n.ds-connect-field:hover, .ds-connect-field:focus-visible, .ds-connect-cancel:focus-visible, .ds-connect-primary:focus-visible { border-color: #7DCFFF; }\n.ds-connect-field::selection { background: #25334B; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Tokyo Night file transfer workspace",
+    "overview": "AeroFile puts the current file, peer and transfer state in view with dark surfaces and consistent mono typography. The interface leads with the current destination and keeps the other destinations visible while the page scrolls.\n\nThe blue file surface and its contour lines identify where to begin on Send. Elsewhere, neutral panels and brief status labels keep pairing, receiving and verification legible.",
+    "keyCharacteristics": [
+      "A persistent navigation rail or bottom bar alongside a scrollable workspace.",
+      "Blue primary actions, cyan selection and plain-language status.",
+      "One bundled mono family for interface text and file details."
+    ],
+    "rules": [
+      {
+        "name": "The Status Text Rule",
+        "body": "Pair meaningful status color with a readable label that names what happened or what needs attention.",
+        "section": "colors"
+      },
+      {
+        "name": "The Surface Hierarchy Rule",
+        "body": "Establish resting card depth with fill and a one-point border. Reserve the contour motif for the file chooser.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do keep destination labels visible in both navigation layouts.",
+      "Do pair status colors with text and show progress together with bytes when available.",
+      "Do keep the contour treatment inside the file chooser."
+    ],
+    "donts": [
+      "Don't extend file chooser contours to other cards or the workspace background.",
+      "Don't use status color as the sole indicator of a transfer outcome."
+    ]
+  }
+}

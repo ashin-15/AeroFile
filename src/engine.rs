@@ -57,6 +57,7 @@ pub struct View {
     pub progress: Option<(u64, u64)>,
     pub code: String,
     pub selected_file: Option<PathBuf>,
+    #[cfg(target_os = "android")]
     pub pasted: Option<String>,
     pub completed: Option<PathBuf>,
     pub paused: bool,

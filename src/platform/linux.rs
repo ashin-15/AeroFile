@@ -7,6 +7,13 @@ use std::{
     sync::Arc,
 };
 const SERVICE: &str = "_aerofile._udp.local.";
+pub(crate) fn device_name() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Linux".into())
+}
 pub fn pairing_addr(node: &Engine) -> iroh::EndpointAddr {
     let mut addr = node.ep.addr();
     if let Ok(interfaces) = if_addrs::get_if_addrs() {
@@ -58,10 +65,7 @@ impl Discovery {
     pub fn start(n: Arc<Engine>) -> Result<Self> {
         let daemon = ServiceDaemon::new()?;
         let id = n.ep.id().to_string();
-        let name = std::fs::read_to_string("/etc/hostname")
-            .unwrap_or_else(|_| "Linux".into())
-            .trim()
-            .to_owned();
+        let name = device_name();
         let instance = format!("AeroFile-{}", &id[..12]);
         let info = ServiceInfo::new(
             SERVICE,

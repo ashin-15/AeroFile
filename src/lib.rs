@@ -1,5 +1,10 @@
+#[cfg(not(target_os = "android"))]
+mod desktop_ui;
+#[cfg(not(target_os = "android"))]
+use desktop_ui as ui;
 mod engine;
 mod platform;
+#[cfg(target_os = "android")]
 mod ui;
 use anyhow::Result;
 use std::sync::Arc;
@@ -48,6 +53,7 @@ fn launch(options: eframe::NativeOptions) -> eframe::Result {
 pub fn desktop() -> eframe::Result {
     launch(eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
+            .with_app_id("aerofile")
             .with_inner_size([780., 640.])
             .with_min_inner_size([360., 440.]),
         ..Default::default()

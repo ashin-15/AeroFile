@@ -1,10 +1,14 @@
 # AeroFile
 
+<img src="assets/aerofile.svg" alt="AeroFile logo" width="80" height="80">
+
 AeroFile sends one file at a time between Linux and Android 14+ devices. Open AeroFile on both devices and enable receiving on the destination. Select that device from Nearby, choose a file, and send. The recipient approves the offer and chooses where to save it. The sender receives a confirmation after the receiver verifies and saves the file.
 
 ## Build and run
 
 On Linux, install a Rust toolchain, working Wayland or X11 graphics drivers, and your desktop's XDG file chooser portal. Start AeroFile with `cargo run --locked`. To open with a file preselected, append `-- /path/to/file`.
+
+Run `./scripts/install-local.sh` to build the Linux release and add AeroFile to your application menu. The script installs the executable in `~/.local/bin` and the launcher and icon under `${XDG_DATA_HOME:-~/.local/share}`. Run it again to update the installation.
 
 For Android, use JDK 21, Android SDK Platform 35, NDK 29.0.14206865, and the Rust ARM64 Android target. With `ANDROID_HOME` set, run:
 

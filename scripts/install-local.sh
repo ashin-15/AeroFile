@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+bin_dir=${AEROFILE_BIN_DIR:-"$HOME/.local/bin"}
+data_dir=${XDG_DATA_HOME:-"$HOME/.local/share"}
+target_dir=${CARGO_TARGET_DIR:-target}
+binary="$bin_dir/aerofile"
+applications="$data_dir/applications"
+icons="$data_dir/icons/hicolor/scalable/apps"
+
+if [[ $bin_dir != /* || $data_dir != /* || $binary == *[=$'\n\r\t']* ]]; then
+    printf '%s\n' 'Use absolute install directories and keep the binary path free of = and control characters.' >&2
+    exit 1
+fi
+
+cargo build --release --locked --bin aerofile --target-dir "$target_dir"
+
+install -d -- "$bin_dir" "$applications" "$icons"
+stage=$(mktemp -d "$bin_dir/.aerofile-install.XXXXXX")
+trap 'rm -f -- "$stage/aerofile" "$stage/aerofile.desktop"; rmdir -- "$stage"' EXIT
+
+# Desktop entries parse string escapes before decoding quoted Exec arguments.
+quoted_binary=$(printf '%s' "$binary" | sed -e 's/\\/\\\\\\\\/g' -e 's/["$\x60]/\\\\&/g' -e 's/%/%%/g')
+cat > "$stage/aerofile.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=AeroFile
+Comment=Transfer files between nearby devices
+Exec="$quoted_binary" %f
+Icon=aerofile
+Terminal=false
+Categories=Network;FileTransfer;
+DESKTOP
+
+if command -v desktop-file-validate >/dev/null; then
+    desktop-file-validate "$stage/aerofile.desktop"
+fi
+
+install -m 0755 -- "$target_dir/release/aerofile" "$stage/aerofile"
+mv -fT -- "$stage/aerofile" "$binary"
+install -m 0644 -- assets/aerofile.svg "$icons/aerofile.svg"
+install -m 0644 -- "$stage/aerofile.desktop" "$applications/aerofile.desktop"
+
+printf 'Installed AeroFile at %s\nLaunch AeroFile from your application menu.\n' "$binary"

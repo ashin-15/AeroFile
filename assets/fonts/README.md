@@ -1,0 +1,1 @@
+JetBrains Mono Nerd Font Regular and Bold are bundled from Nerd Fonts 3.5.1 (Arch package ttf-jetbrains-mono-nerd 3.5.1-2). The font files are distributed under the accompanying SIL Open Font License.
