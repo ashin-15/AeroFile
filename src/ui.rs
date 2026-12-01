@@ -1,38 +1,144 @@
 use crate::{
     AppCore,
-    engine::{invite, resolve},
+    appearance::{paint_logo, size_label},
+    engine::{Peer, invite, resolve},
     platform,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::{
+    f32::consts::TAU,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, TryRecvError},
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
-const BLUE: Color32 = Color32::from_rgb(122, 162, 247);
-const BACKGROUND: Color32 = Color32::from_rgb(26, 27, 38);
-const BORDER: Color32 = Color32::from_rgb(59, 66, 97);
+const BLUE: Color32 = Color32::from_rgb(139, 173, 255);
+const CHROME: Color32 = Color32::from_rgb(21, 23, 34);
+const BACKGROUND: Color32 = Color32::from_rgb(24, 26, 38);
+const BORDER: Color32 = Color32::from_rgb(55, 61, 82);
 const AMBER: Color32 = Color32::from_rgb(224, 175, 104);
 const GREEN: Color32 = Color32::from_rgb(158, 206, 106);
-const PANEL: Color32 = Color32::from_rgb(36, 40, 59);
-const MUTED: Color32 = Color32::from_rgb(169, 177, 214);
+const PANEL: Color32 = Color32::from_rgb(32, 35, 50);
+const CYAN: Color32 = Color32::from_rgb(125, 207, 255);
+const MUTED: Color32 = Color32::from_rgb(171, 179, 205);
+const TEXT: Color32 = Color32::from_rgb(215, 223, 249);
+const CONTROL: Color32 = Color32::from_rgb(40, 44, 60);
+const IDLE_POLL: Duration = Duration::from_millis(200);
+const BOLD: &str = "JetBrains Mono Bold";
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Send,
+    Connect,
+    Receive,
+    Transfers,
+}
+
+impl Tab {
+    const ALL: [Self; 4] = [Self::Send, Self::Connect, Self::Receive, Self::Transfers];
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Send => "\u{f1d8}",
+            Self::Connect => "\u{f0c1}",
+            Self::Receive => "\u{f019}",
+            Self::Transfers => "\u{f0ec}",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Send => "Send",
+            Self::Connect => "Connect",
+            Self::Receive => "Receive",
+            Self::Transfers => "Transfers",
+        }
+    }
+}
+
+struct Connection {
+    address: iroh::EndpointAddr,
+    label: String,
+    compare_code: bool,
+}
+
+struct Incoming {
+    name: String,
+    size: u64,
+    peer: iroh::EndpointId,
+    code: String,
+}
+
+struct Transfer {
+    status: String,
+    progress: Option<(u64, u64)>,
+    code: String,
+    completed: Option<PathBuf>,
+    paused: bool,
+    trust_target: Option<iroh::EndpointAddr>,
+    verify_sender: bool,
+}
+
 pub struct App {
     core: Arc<AppCore>,
     target: String,
-    qr: bool,
-    manual: bool,
+    invitation_qr: Option<(String, qrcode::QrCode)>,
+    device_name: Option<String>,
+    staged_file: Option<(PathBuf, Option<u64>)>,
+    completed_file: Option<(PathBuf, Option<String>)>,
+    message: Option<(String, Instant)>,
+    tab: Tab,
+    connect_from_send: bool,
+    draft: String,
+    resolved: Option<Connection>,
+    resolving: Option<Receiver<anyhow::Result<Connection>>>,
+    connect_error: Option<String>,
+    incoming_seen: bool,
+    radar_started: Option<f64>,
+    remembered_routes: Vec<(String, String)>,
+    routes_refreshed: Option<Instant>,
     remember: bool,
     recipient: Option<String>,
 }
 impl App {
     pub(crate) fn new(core: Arc<AppCore>, ctx: &egui::Context) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "JetBrains Mono".into(),
+            Arc::new(egui::FontData::from_static(include_bytes!(
+                "../assets/fonts/JetBrainsMonoNerdFont-Regular.ttf"
+            ))),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "JetBrains Mono".into());
+        fonts.font_data.insert(
+            BOLD.into(),
+            Arc::new(egui::FontData::from_static(include_bytes!(
+                "../assets/fonts/JetBrainsMonoNerdFont-Bold.ttf"
+            ))),
+        );
+        fonts.families.insert(
+            egui::FontFamily::Name(BOLD.into()),
+            [
+                vec![BOLD.into()],
+                fonts.families[&egui::FontFamily::Monospace].clone(),
+            ]
+            .concat(),
+        );
+        ctx.set_fonts(fonts);
+
         let mut v = egui::Visuals::dark();
         v.panel_fill = BACKGROUND;
         v.window_fill = PANEL;
-        v.override_text_color = Some(Color32::from_rgb(192, 202, 245));
+        v.override_text_color = Some(TEXT);
         v.selection.bg_fill = BLUE.gamma_multiply(0.45);
         v.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, BLUE);
         v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, BLUE);
-        v.widgets.inactive.weak_bg_fill = PANEL;
+        v.widgets.inactive.weak_bg_fill = CONTROL;
         v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
         for style in [
             &mut v.widgets.inactive,
@@ -47,12 +153,28 @@ impl App {
             s.spacing.item_spacing = egui::vec2(10., 10.);
             s.spacing.interact_size.y = 48.;
             s.spacing.button_padding = egui::vec2(12., 7.);
+            for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
+                s.text_styles.insert(style, egui::FontId::monospace(15.));
+            }
         });
         Self {
             core,
             target: String::new(),
-            qr: false,
-            manual: false,
+            invitation_qr: None,
+            device_name: platform::device_name(),
+            staged_file: None,
+            completed_file: None,
+            message: None,
+            tab: Tab::Send,
+            connect_from_send: false,
+            draft: String::new(),
+            resolved: None,
+            resolving: None,
+            connect_error: None,
+            incoming_seen: false,
+            radar_started: None,
+            remembered_routes: Vec::new(),
+            routes_refreshed: None,
             remember: false,
             recipient: None,
         }
@@ -60,241 +182,424 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        let node = &self.core.node;
-        ctx.request_repaint_after(Duration::from_millis(200));
+        let node = self.core.node.clone();
+        ctx.request_repaint_after(IDLE_POLL);
         if let Some(file) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
         {
             node.view.lock().unwrap().selected_file = Some(file);
         }
-        let (
-            peers,
-            file,
-            status,
-            ad,
-            request,
-            progress,
-            code,
-            completed,
-            paused,
-            selecting_destination,
-            trust_target,
-            verify_sender,
-        ) = {
+        let (peers, file, ad, request, selecting_destination, transfer) = {
             let mut v = node.view.lock().unwrap();
             if let Some(link) = v.pasted.take() {
-                self.target = link;
-                self.recipient = None;
-                self.manual = true;
+                self.draft = link;
+                self.connect_error = None;
+                self.resolving = None;
+                self.tab = Tab::Connect;
+            }
+            if let Some(error) = v.android_error.take() {
+                self.message = Some((error, Instant::now()));
             }
             (
                 v.nearby.values().cloned().collect::<Vec<_>>(),
                 v.selected_file.clone(),
-                v.notice.clone(),
                 v.advertisement.clone(),
-                v.request
-                    .as_ref()
-                    .map(|r| (r.offer.name.clone(), r.offer.size, r.peer, r.code.clone())),
-                v.progress,
-                v.code.clone(),
-                v.completed.clone(),
-                v.paused,
+                v.request.as_ref().map(|r| Incoming {
+                    name: r.offer.name.clone(),
+                    size: r.offer.size,
+                    peer: r.peer,
+                    code: r.code.clone(),
+                }),
                 v.selecting_destination,
-                v.trust_target.clone(),
-                v.verify_sender.is_some(),
+                Transfer {
+                    status: v.notice.clone(),
+                    progress: v.progress,
+                    code: v.code.clone(),
+                    completed: v.completed.clone(),
+                    paused: v.paused,
+                    trust_target: v.trust_target.clone(),
+                    verify_sender: v.verify_sender.is_some(),
+                },
             )
         };
-        egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin::same(20)))
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                #[cfg(target_os = "android")]
-                ui.add_space(14.);
-                ui.heading(RichText::new("AeroFile").size(32.).strong());
-                let mut on = node.receiving.load(Ordering::Acquire);
-                let label = if on { "Stop receiving" } else { "Enable receiving" };
-                if ui.button(label).clicked() {
-                    on = !on;
-                    node.receiving.store(on, Ordering::Release);
-                    node.view.lock().unwrap().advertisement = if on {
-                        "Advertising…"
-                    } else {
-                        "Receiving off"
-                    }
-                    .into();
-                    match &self.core.discovery {
-                        Some(d) => {
-                            if let Err(e) = d.advertise(on) {
-                                node.note(e.to_string())
-                            }
-                        }
-                        None => node.note("Use an invitation to connect directly"),
-                    }
-                }
-                if on {
-                    ui.colored_label(MUTED, &ad);
-                    let addr = platform::pairing_addr(node);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Show pairing QR").clicked() {
-                            self.qr = !self.qr
-                        }
-                        if ui.button("Copy invitation").clicked() {
-                            #[cfg(not(target_os = "android"))]
-                            ctx.copy_text(invite(&addr));
-                            #[cfg(target_os = "android")]
-                            platform::copy_invitation(node, &invite(&addr));
-                        }
-                    });
-                    for a in addr.ip_addrs().filter(|a| a.is_ipv4()) {
-                        ui.label(format!("Address   {a}"));
-                    }
-                    if self.qr
-                        && let Ok(qr) = qrcode::QrCode::new(invite(&addr))
-                    {
-                        let side = qr.width() + 8;
-                        let scale = (ui.available_width() / side as f32).floor().clamp(2., 5.);
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::Vec2::splat(side as f32 * scale),
-                            egui::Sense::hover(),
-                        );
-                        let p = ui.painter();
-                        p.rect_filled(rect, 0, Color32::WHITE);
-                        for y in 0..qr.width() {
-                            for x in 0..qr.width() {
-                                if qr[(x, y)] == qrcode::Color::Dark {
-                                    let pos = rect.min
-                                        + egui::vec2(
-                                            (x + 4) as f32 * scale,
-                                            (y + 4) as f32 * scale,
-                                        );
-                                    p.rect_filled(
-                                        egui::Rect::from_min_size(pos, egui::Vec2::splat(scale)),
-                                        0,
-                                        Color32::BLACK,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                ui.separator();
-                ui.heading("Nearby");
-                if peers.is_empty() {
-                    egui::Frame::new().fill(PANEL).stroke(egui::Stroke::new(1.0_f32, BORDER))
-                        .corner_radius(10).inner_margin(egui::Margin::same(14))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.label("No nearby devices yet");
-                            ui.colored_label(MUTED, "Enable receiving on the other device, or connect by address or QR.");
-                        });
-                }
-                for peer in peers {
-                    let token = invite(&peer.addr);
-                    if ui
-                        .selectable_label(self.target == token, &peer.name)
-                        .clicked()
-                    {
-                        self.target = token;
-                        self.recipient = Some(peer.name);
-                    }
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Enter address or invitation").clicked() {
-                        #[cfg(not(target_os = "android"))]
+        if self.staged_file.as_ref().map(|(path, _)| path) != file.as_ref() {
+            self.staged_file = file.as_ref().map(|path| {
+                let size = path.metadata().ok().map(|metadata| metadata.len());
+                (path.clone(), size)
+            });
+        }
+        if self.completed_file.as_ref().map(|(path, _)| path) != transfer.completed.as_ref() {
+            self.completed_file = transfer
+                .completed
+                .as_ref()
+                .map(|path| (path.clone(), node.received_name(path)));
+        }
+        self.poll_connection();
+        if request.is_some() && !self.incoming_seen {
+            self.tab = Tab::Receive;
+        }
+        self.incoming_seen = request.is_some();
+        if request.is_none() {
+            self.remember = false;
+        }
+
+        let [left, top, right, bottom] =
+            platform::safe_insets().map(|pixels| pixels as f32 / ctx.pixels_per_point());
+        let margins = |horizontal: f32, vertical: f32| egui::Margin {
+            left: (horizontal + left).ceil() as i8,
+            right: (horizontal + right).ceil() as i8,
+            top: vertical as i8,
+            bottom: vertical as i8,
+        };
+        egui::TopBottomPanel::top("android_header")
+            .frame(
+                egui::Frame::new()
+                    .fill(CHROME)
+                    .inner_margin(margins(16., 8.)),
+            )
+            .show(ctx, |ui| {
+                ui.add_space(top);
+                ui.horizontal(|ui| {
+                    paint_logo(ui, BLUE, CYAN);
+                    ui.label(bold("AeroFile", 21.));
+                });
+            });
+        egui::TopBottomPanel::bottom("android_navigation")
+            .frame(
+                egui::Frame::new()
+                    .fill(CHROME)
+                    .inner_margin(margins(8., 6.)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                ui.columns(Tab::ALL.len(), |columns| {
+                    for (tab, ui) in Tab::ALL.into_iter().zip(columns) {
+                        let selected = self.tab == tab;
+                        if nav_button(ui, tab, selected, tab == Tab::Receive && request.is_some())
+                            .clicked()
                         {
-                            self.manual = !self.manual;
+                            self.tab = tab;
+                            self.connect_from_send = false;
                         }
-                        #[cfg(target_os = "android")]
-                        platform::edit_target(node, &self.target);
-                    }
-                    #[cfg(target_os = "android")]
-                    if ui.button("Scan QR").clicked() {
-                        platform::scan(node);
                     }
                 });
-                #[cfg(not(target_os = "android"))]
-                if self.manual
-                    && ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.target)
-                                .hint_text("IP:port or aerofile:// invitation")
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed()
-                    {
-                    self.recipient = None;
-                }
-                if let Ok(routes) = node.remembered_routes()
-                    && !routes.is_empty()
-                {
-                    ui.collapsing("Remembered devices", |ui| {
-                        for (id, route) in routes {
-                            let label = format!("Device {}", &id[..12]);
-                            if ui.selectable_label(self.target == route, &label).clicked() {
-                                self.target = route;
-                                self.recipient = Some(label);
-                            }
-                        }
-                    });
-                }
-                ui.separator();
-                ui.heading("Send a file");
-                if !self.target.trim().is_empty() {
-                    ui.colored_label(
-                        MUTED,
-                        format!(
-                            "To {}",
-                            self.recipient
-                                .as_deref()
-                                .unwrap_or("device from address or invitation")
-                        ),
+                ui.add_space(bottom);
+            });
+        if self.tab == Tab::Send && file.is_some() {
+            egui::TopBottomPanel::bottom("android_send")
+                .frame(
+                    egui::Frame::new()
+                        .fill(BACKGROUND)
+                        .inner_margin(margins(14., 14.)),
+                )
+                .show(ctx, |ui| {
+                    let label = self.recipient.as_ref().map_or_else(
+                        || "Send file".to_owned(),
+                        |recipient| format!("Send to {recipient}"),
                     );
-                }
-                if ui.button("Choose file…").clicked() {
-                    platform::pick_file(node);
-                }
-                if let Some(path) = file {
-                    ui.label(path.file_name().unwrap_or_default().to_string_lossy());
-                    if ui
-                        .add_enabled(
-                            !self.target.is_empty() && node.slot.available_permits() > 0,
-                            egui::Button::new(
-                                RichText::new("Send file").color(BACKGROUND),
-                            )
-                            .fill(BLUE)
-                            .stroke(egui::Stroke::NONE),
-                        )
-                        .clicked()
+                    let enabled = node.slot.available_permits() > 0
+                        && (self.resolved.is_some() || !self.target.is_empty());
+                    let send = primary_button(ui, label, enabled && file.is_some());
+                    if let Some(path) = file.as_ref()
+                        && send.clicked()
                     {
+                        let path = path.clone();
                         let target = self.target.clone();
-                        let n = node.clone();
+                        let resolved = self.resolved.as_ref().map(|connection| {
+                            (connection.address.clone(), connection.compare_code)
+                        });
+                        let node = node.clone();
                         self.core.rt.spawn(async move {
-                            if let Err(e) = async {
-                                let addr = resolve(&target).await?;
-                                n.send(
-                                    addr,
-                                    path,
-                                    target.trim().parse::<std::net::SocketAddr>().is_ok(),
-                                )
-                                .await
+                            let result = async {
+                                let (addr, compare_code) = match resolved {
+                                    Some(connection) => connection,
+                                    None => (resolve(&target).await?, false),
+                                };
+                                node.send(addr, path, compare_code).await
                             }
-                            .await
-                            {
-                                n.note(format!("{e:#}"));
+                            .await;
+                            if let Err(error) = result {
+                                node.note(format!("{error:#}"));
                             }
                         });
+                        self.tab = Tab::Transfers;
+                    }
+                });
+        }
+        if self.tab != Tab::Send || !peers.is_empty() {
+            self.radar_started = None;
+        }
+        if self.tab == Tab::Send
+            && self
+                .routes_refreshed
+                .is_none_or(|last| last.elapsed() >= IDLE_POLL)
+        {
+            self.remembered_routes = node.remembered_routes().unwrap_or_default();
+            self.routes_refreshed = Some(Instant::now());
+        }
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BACKGROUND)
+                    .inner_margin(margins(14., 14.)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(self.tab.label())
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if self.tab == Tab::Connect && self.connect_from_send {
+                                let back = egui::Button::new(RichText::new("\u{f060}").size(18.))
+                                    .min_size(egui::vec2(48., 48.))
+                                    .frame(false);
+                                if ui.add(back).on_hover_text("Back to Send").clicked() {
+                                    self.tab = Tab::Send;
+                                    self.connect_from_send = false;
+                                }
+                            }
+                            ui.label(bold(self.tab.label(), 28.));
+                        });
+                        match self.tab {
+                            Tab::Send => {
+                                self.send_page(ui, file.as_deref(), peers);
+                            }
+                            Tab::Connect => self.connect_page(ui),
+                            Tab::Receive => {
+                                if let Some(request) = request {
+                                    self.incoming_card(ui, request, selecting_destination);
+                                }
+                                self.receive_card(ui, &ad);
+                            }
+                            Tab::Transfers => self.transfer_card(ui, &transfer),
+                        }
+                        if let Some((message, since)) = &self.message
+                            && since.elapsed() < Duration::from_secs(6)
+                        {
+                            ui.colored_label(AMBER, message);
+                        }
+                    });
+            });
+    }
+}
+
+impl App {
+    fn send_page(&mut self, ui: &mut egui::Ui, file: Option<&Path>, peers: Vec<Peer>) {
+        let node = self.core.node.clone();
+        if let Some(path) = file {
+            card(ui, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_sized([92., 48.], egui::Button::new("Change"))
+                        .clicked()
+                    {
+                        platform::pick_file(&node);
+                    }
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        ui.add(egui::Label::new(bold(name.as_ref(), 16.)).truncate())
+                            .on_hover_text(name);
+                        if let Some((_, Some(size))) = self.staged_file {
+                            secondary(ui, size_label(size));
+                        }
+                    });
+                });
+            });
+        } else if full_button(ui, "Choose file…").clicked() {
+            platform::pick_file(&node);
+        }
+        card(ui, |ui| {
+            if peers.is_empty() && self.core.discovery.is_some() {
+                ui.horizontal(|ui| {
+                    let now = ui.input(|input| input.time);
+                    let elapsed = now - *self.radar_started.get_or_insert(now);
+                    discovery_radar(ui, elapsed);
+                    secondary(ui, "No nearby devices");
+                });
+            } else if peers.is_empty() {
+                secondary(ui, "No nearby devices");
+            } else {
+                ui.label(bold("Nearby devices", 15.));
+            }
+            for peer in peers {
+                let token = invite(&peer.addr);
+                if peer_button(
+                    ui,
+                    self.resolved.is_none() && self.target == token,
+                    &peer.name,
+                )
+                .clicked()
+                {
+                    self.resolved = None;
+                    self.target = token;
+                    self.recipient = Some(peer.name);
+                    self.resolving = None;
+                }
+            }
+            if !self.remembered_routes.is_empty() {
+                ui.collapsing("Remembered devices", |ui| {
+                    for (id, route) in &self.remembered_routes {
+                        let label = format!("Device {}", &id[..12]);
+                        if peer_button(ui, self.resolved.is_none() && self.target == *route, &label)
+                            .clicked()
+                        {
+                            self.resolved = None;
+                            self.target = route.clone();
+                            self.recipient = Some(label);
+                            self.resolving = None;
+                        }
+                    }
+                });
+            }
+
+            if full_button(ui, "Connect manually").clicked() {
+                self.tab = Tab::Connect;
+                self.connect_from_send = true;
+            }
+        });
+    }
+
+    fn incoming_card(&mut self, ui: &mut egui::Ui, request: Incoming, selecting_destination: bool) {
+        let node = self.core.node.clone();
+        let Incoming {
+            name,
+            size,
+            peer,
+            code,
+        } = request;
+        card(ui, |ui| {
+            ui.label(bold("Incoming request", 14.));
+            ui.label(bold(&name, 17.));
+            secondary(
+                ui,
+                format!("{} · From {}", size_label(size), &peer.to_string()[..12]),
+            );
+            if !node.trusted(peer) {
+                ui.label(format!("Compare on both devices: {code}"));
+                ui.checkbox(&mut self.remember, "Codes match. Remember device.");
+            }
+            ui.columns(2, |columns| {
+                let decline = columns[0]
+                    .add_enabled_ui(!selecting_destination, |ui| full_button(ui, "Decline"))
+                    .inner;
+                let accept = primary_button(&mut columns[1], "Accept", !selecting_destination);
+                if decline.clicked() {
+                    self.remember = false;
+                    if let Some(request) = node.view.lock().unwrap().request.take() {
+                        let _ = request.answer.send(None);
                     }
                 }
+                if accept.clicked() {
+                    if self.remember
+                        && let Err(error) = node.remember(peer)
+                    {
+                        platform::report_error(&node, error.to_string());
+                        return;
+                    }
+                    self.remember = false;
+                    node.view.lock().unwrap().selecting_destination = true;
+                    platform::destination(&name, &node);
+                }
+            });
+        });
+    }
+
+    fn receive_card(&mut self, ui: &mut egui::Ui, ad: &str) {
+        let node = self.core.node.clone();
+        let mut on = node.receiving.load(Ordering::Acquire);
+        card(ui, |ui| {
+            if receive_switch(ui, on).clicked() {
+                on = !on;
+                node.receiving.store(on, Ordering::Release);
+                node.view.lock().unwrap().advertisement =
+                    if on { "Advertising…" } else { "" }.into();
+                if let Some(discovery) = &self.core.discovery
+                    && let Err(error) = discovery.advertise(on)
+                {
+                    platform::report_error(&node, error.to_string());
+                }
+            }
+        });
+        if ad.starts_with("Advertisement failed") || ad.starts_with("Could not stop") {
+            ui.colored_label(AMBER, ad);
+        }
+        if !on {
+            return;
+        }
+        let address = platform::pairing_addr(&node);
+        let invitation = invite(&address);
+        if self
+            .invitation_qr
+            .as_ref()
+            .is_none_or(|(link, _)| *link != invitation)
+        {
+            self.invitation_qr = qrcode::QrCode::new(&invitation)
+                .ok()
+                .map(|qr| (invitation.clone(), qr));
+        }
+        let local_address = address.ip_addrs().min_by_key(|address| match address.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_private() => 0,
+            std::net::IpAddr::V4(_) => 1,
+            std::net::IpAddr::V6(_) => 2,
+        });
+        card(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                if let Some((_, qr)) = &self.invitation_qr {
+                    show_qr(ui, qr);
+                } else {
+                    secondary(ui, "Invitation QR unavailable");
+                }
+                if let Some(name) = &self.device_name {
+                    ui.label(bold(name, 16.));
+                }
+                if let Some(address) = local_address {
+                    secondary(ui, address.to_string());
+                }
+            });
+            ui.columns(2, |columns| {
+                let (label, text) = local_address.map_or_else(
+                    || ("Copy invite", invitation.clone()),
+                    |address| ("Copy address", address.to_string()),
+                );
+                if full_button(&mut columns[0], label).clicked() {
+                    platform::copy_invitation(&node, &text);
+                }
+                if full_button(&mut columns[1], "Share invite").clicked() {
+                    platform::share_invitation(&node, &invitation);
+                }
+            });
+        });
+    }
+
+    fn transfer_card(&self, ui: &mut egui::Ui, transfer: &Transfer) {
+        let node = &self.core.node;
+        let Transfer {
+            status,
+            progress,
+            code,
+            completed,
+            paused,
+            trust_target,
+            verify_sender,
+        } = transfer;
+        if status.is_empty() && progress.is_none() && code.is_empty() && completed.is_none() {
+            secondary(ui, "No transfers yet");
+            return;
+        }
+        if !status.is_empty() || progress.is_some() || !code.is_empty() || *paused {
+            card(ui, |ui| {
                 if !status.is_empty() {
-                    ui.separator();
-                    ui.heading("Transfer");
-                    if paused { ui.colored_label(AMBER, status); }
-                    else if completed.is_some() && status == "Received and verified" { ui.colored_label(GREEN, status); }
-                    else { ui.label(status); }
+                    if *paused {
+                        ui.colored_label(AMBER, status);
+                    } else if completed.is_some() && status == "Received and verified" {
+                        ui.colored_label(GREEN, status);
+                    } else {
+                        ui.label(status);
+                    }
                 }
                 if !code.is_empty() {
                     ui.label(format!("Compare on both devices   {code}"));
-                    if verify_sender {
-                        ui.horizontal(|ui| {
+                    if *verify_sender {
+                        ui.horizontal_wrapped(|ui| {
                             for (label, confirmed) in [("Codes match", true), ("Cancel", false)] {
                                 if ui.button(label).clicked()
                                     && let Some(answer) =
@@ -306,85 +611,338 @@ impl eframe::App for App {
                         });
                     }
                     if let Some(target) = trust_target
-                        && !verify_sender
+                        && !*verify_sender
                         && !node.trusted(target.id)
                         && ui.button("Codes match · remember this device").clicked()
-                        && let Err(e) = node.remember_route(&target)
+                        && let Err(e) = node.remember_route(target)
                     {
                         node.note(e.to_string());
                     }
                 }
                 if let Some((done, total)) = progress {
                     ui.add(
-                        egui::ProgressBar::new(done as f32 / total.max(1) as f32)
+                        egui::ProgressBar::new(*done as f32 / (*total).max(1) as f32)
                             .fill(BLUE)
-                            .text(format!("{done} / {total} bytes")),
+                            .desired_height(8.),
+                    );
+                    secondary(
+                        ui,
+                        format!("{} / {}", size_label(*done), size_label(*total)),
                     );
                 }
-                if paused {
-                    if let Some((done, total)) = progress {
-                        ui.colored_label(AMBER, format!("{} bytes remaining", total.saturating_sub(done)));
-                    }
-                    if ui.button("Continue on mobile data").clicked() {
-                        node.allow_meter();
-                    }
+                if *paused && full_button(ui, "Continue on mobile data").clicked() {
+                    node.allow_meter();
                 }
-                if let Some(p) = completed
-                    && ui.button("Open received file").clicked()
-                    && let Err(e) = platform::open(&p)
+            });
+        }
+        if let Some(path) = completed {
+            card(ui, |ui| {
+                ui.label(bold("Completed", 15.));
+                if let Some((_, Some(name))) = &self.completed_file {
+                    ui.label(bold(name, 16.));
+                }
+                if full_button(ui, "Open file").clicked()
+                    && let Err(error) = platform::open(path)
                 {
-                    node.note(e.to_string())
+                    platform::report_error(node, error.to_string());
                 }
             });
-        });
-        if let Some((name, size, peer, code)) = request {
-            let mut window = egui::Window::new("Incoming file")
-                .collapsible(false)
-                .resizable(false);
-            if ctx.screen_rect().width() < 560. {
-                window = window.anchor(egui::Align2::CENTER_BOTTOM, [0., -10.]);
-            }
-            window.show(ctx, |ui| {
-                ui.heading(name.as_str());
-                ui.label(format!("{size} bytes"));
-                ui.label(format!("Sender   {}", &peer.to_string()[..12]));
-                if node.trusted(peer) {
-                    ui.colored_label(GREEN, "Remembered device");
-                } else {
-                    ui.label(format!("Compare on both devices   {code}"));
-                    ui.checkbox(&mut self.remember, "Codes match · remember this device");
-                }
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !selecting_destination,
-                            egui::Button::new("Accept and save…"),
-                        )
-                        .clicked()
-                    {
-                        if self.remember
-                            && let Err(e) = node.remember(peer)
-                        {
-                            node.note(e.to_string());
-                            return;
-                        }
-                        self.remember = false;
-                        node.view.lock().unwrap().selecting_destination = true;
-                        platform::destination(&name, node);
-                    }
-                    if ui
-                        .add_enabled(!selecting_destination, egui::Button::new("Decline"))
-                        .clicked()
-                    {
-                        self.remember = false;
-                        if let Some(r) = node.view.lock().unwrap().request.take() {
-                            let _ = r.answer.send(None);
-                        }
-                    }
-                });
-            });
-        } else {
-            self.remember = false;
         }
     }
+
+    fn connect_page(&mut self, ui: &mut egui::Ui) {
+        let node = self.core.node.clone();
+        card(ui, |ui| {
+            let address = if self.draft.is_empty() {
+                RichText::new("Address or invitation").color(MUTED)
+            } else {
+                RichText::new(&self.draft).color(TEXT)
+            };
+            if ui
+                .add_sized(
+                    [ui.available_width(), 48.],
+                    egui::Button::new(address).fill(CHROME).truncate(),
+                )
+                .clicked()
+            {
+                platform::edit_target(&node, &self.draft);
+            }
+            let resolving = self.resolving.is_some();
+            if primary_button(
+                ui,
+                if resolving {
+                    "Connecting…"
+                } else {
+                    "Connect"
+                },
+                !resolving && !self.draft.trim().is_empty(),
+            )
+            .clicked()
+            {
+                let (sender, receiver) = mpsc::channel();
+                let input = self.draft.trim().to_owned();
+                self.connect_error = None;
+                self.resolving = Some(receiver);
+                self.core.rt.spawn(async move {
+                    let result = resolve(&input).await.map(|address| {
+                        let compare_code = input.parse::<SocketAddr>().is_ok();
+                        let label = if compare_code {
+                            input
+                        } else {
+                            format!("Device {}", &address.id.to_string()[..12])
+                        };
+                        Connection {
+                            address,
+                            label,
+                            compare_code,
+                        }
+                    });
+                    let _ = sender.send(result);
+                });
+            }
+            if let Some(error) = &self.connect_error {
+                ui.colored_label(AMBER, error);
+            }
+        });
+        if full_button(ui, "Scan QR").clicked() {
+            platform::scan(&node);
+        }
+    }
+
+    fn poll_connection(&mut self) {
+        let Some(receiver) = &self.resolving else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Connection attempt stopped")),
+        };
+        self.resolving = None;
+        match result {
+            Ok(connection) => {
+                self.recipient = Some(connection.label.clone());
+                self.resolved = Some(connection);
+                if self.tab == Tab::Connect {
+                    self.tab = Tab::Send;
+                    self.connect_from_send = false;
+                }
+            }
+            Err(_) => {
+                let message = if self.draft.trim().parse::<SocketAddr>().is_ok() {
+                    "Could not reach device. Check its address and receiving setting."
+                } else {
+                    "Enter an IP:port or a valid invitation."
+                };
+                self.connect_error = Some(message.into());
+            }
+        }
+    }
+}
+
+fn bold(label: impl Into<String>, size: f32) -> RichText {
+    RichText::new(label).font(egui::FontId::new(size, egui::FontFamily::Name(BOLD.into())))
+}
+
+fn secondary(ui: &mut egui::Ui, label: impl Into<String>) {
+    ui.label(RichText::new(label).color(MUTED).size(13.));
+}
+
+fn nav_button(ui: &mut egui::Ui, tab: Tab, selected: bool, pending: bool) -> egui::Response {
+    let width = ui.available_width();
+    let color = if selected { CHROME } else { TEXT };
+    let mut button = egui::Button::selectable(selected, "").corner_radius(11);
+    if selected {
+        button = button.fill(BLUE).stroke(egui::Stroke::NONE);
+    }
+    let response = ui.add_sized([width, 52.], button);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            tab.label(),
+        )
+    });
+    let center = response.rect.center();
+    ui.painter().text(
+        center - egui::vec2(0., 9.),
+        egui::Align2::CENTER_CENTER,
+        tab.icon(),
+        egui::FontId::monospace(18.),
+        color,
+    );
+    ui.painter().text(
+        center + egui::vec2(0., 11.),
+        egui::Align2::CENTER_CENTER,
+        tab.label(),
+        egui::FontId::monospace(12.),
+        color,
+    );
+    if pending {
+        ui.painter().circle_filled(
+            response.rect.center_top() + egui::vec2(15., 11.),
+            3.,
+            if selected { CHROME } else { CYAN },
+        );
+    }
+    response
+}
+
+fn discovery_radar(ui: &mut egui::Ui, elapsed: f64) {
+    const PERIOD: f64 = 2.8;
+    const REST_ANGLE: f32 = -TAU / 4.;
+    const TRAIL: f32 = TAU / 5.;
+    const SEGMENTS: usize = 16;
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(60.), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    let center = rect.center();
+    let radius = 27.;
+    for ratio in [0.35, 0.67, 1.] {
+        let color = CYAN.gamma_multiply(if ratio == 1. { 0.30 } else { 0.18 });
+        painter.circle_stroke(center, radius * ratio, egui::Stroke::new(1.0_f32, color));
+    }
+    let crosshair = egui::Stroke::new(1.0_f32, CYAN.gamma_multiply(0.12));
+    painter.hline(center.x - radius..=center.x + radius, center.y, crosshair);
+    painter.vline(center.x, center.y - radius..=center.y + radius, crosshair);
+
+    let angle = if platform::animations_enabled() {
+        ui.ctx().request_repaint_after(Duration::from_millis(34));
+        REST_ANGLE + TAU * (elapsed / PERIOD).fract() as f32
+    } else {
+        REST_ANGLE
+    };
+    let tip = |angle| center + egui::Vec2::angled(angle) * radius;
+    let mut sweep = egui::Mesh::default();
+    sweep.colored_vertex(center, CYAN.gamma_multiply(0.05));
+    for segment in 0..=SEGMENTS {
+        let fraction = segment as f32 / SEGMENTS as f32;
+        sweep.colored_vertex(
+            tip(angle - TRAIL * (1. - fraction)),
+            CYAN.gamma_multiply(0.19 * fraction * fraction),
+        );
+        if segment > 0 {
+            sweep.add_triangle(0, segment as u32, segment as u32 + 1);
+        }
+    }
+    painter.add(egui::Shape::mesh(sweep));
+    painter.line_segment(
+        [center, tip(angle)],
+        egui::Stroke::new(1.0_f32, CYAN.gamma_multiply(0.72)),
+    );
+    painter.circle_filled(center, 2., CYAN);
+}
+
+fn receive_switch(ui: &mut egui::Ui, on: bool) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            ui.is_enabled(),
+            on,
+            "Discoverable",
+        )
+    });
+    let visuals = ui.style().interact(&response);
+    let track = egui::Rect::from_center_size(
+        rect.right_center() - egui::vec2(21., 0.),
+        egui::vec2(42., 24.),
+    );
+    ui.painter().text(
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        "Discoverable",
+        egui::FontId::monospace(15.),
+        TEXT,
+    );
+    let target = on ^ response.clicked();
+    ui.painter().rect(
+        track,
+        12,
+        if target { BLUE } else { CONTROL },
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let position = if platform::animations_enabled() {
+        ui.ctx().animate_bool_with_time(response.id, target, 0.16)
+    } else if target {
+        1.
+    } else {
+        0.
+    };
+    let offset = egui::lerp(-9. ..=9., position);
+    ui.painter()
+        .circle_filled(track.center() + egui::vec2(offset, 0.), 8., TEXT);
+    response
+}
+
+fn show_qr(ui: &mut egui::Ui, qr: &qrcode::QrCode) {
+    let side = qr.width() + 8;
+    let pixels_per_point = ui.ctx().pixels_per_point();
+    let module_pixels = (ui.available_width().min(184.) * pixels_per_point / side as f32).floor();
+    if module_pixels < 1. {
+        secondary(ui, "Invitation QR unavailable");
+        return;
+    }
+    let scale = module_pixels / pixels_per_point;
+    let (rect, _) =
+        ui.allocate_exact_size(egui::Vec2::splat(side as f32 * scale), egui::Sense::hover());
+    let origin = (rect.min.to_vec2() * pixels_per_point).round() / pixels_per_point;
+    let rect = egui::Rect::from_min_size(origin.to_pos2(), rect.size());
+    let p = ui.painter();
+    p.rect_filled(rect, 0, Color32::WHITE);
+    for y in 0..qr.width() {
+        for x in 0..qr.width() {
+            if qr[(x, y)] == qrcode::Color::Dark {
+                let pos = rect.min + egui::vec2((x + 4) as f32 * scale, (y + 4) as f32 * scale);
+                p.rect_filled(
+                    egui::Rect::from_min_size(pos, egui::Vec2::splat(scale)),
+                    0,
+                    Color32::BLACK,
+                );
+            }
+        }
+    }
+}
+
+fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(egui::Stroke::new(1.0_f32, BORDER))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            content(ui);
+        });
+}
+
+fn peer_button(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+    let mut button = egui::Button::selectable(selected, label);
+    if selected {
+        button = button
+            .fill(CONTROL)
+            .stroke(egui::Stroke::new(1.0_f32, CYAN));
+    }
+    ui.add_sized([ui.available_width(), 48.], button)
+}
+
+fn full_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add_sized([ui.available_width(), 48.], egui::Button::new(label))
+}
+
+fn primary_button(ui: &mut egui::Ui, label: impl Into<String>, enabled: bool) -> egui::Response {
+    let width = ui.available_width();
+    ui.add_enabled_ui(enabled, |ui| {
+        let text_color = if enabled { BACKGROUND } else { MUTED };
+        let button = egui::Button::new(bold(label, 15.).color(text_color))
+            .fill(if enabled { BLUE } else { PANEL })
+            .stroke(egui::Stroke::NONE);
+        ui.add_sized([width, 48.], button)
+    })
+    .inner
 }

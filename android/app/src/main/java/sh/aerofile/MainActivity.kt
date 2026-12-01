@@ -5,11 +5,15 @@ import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.widget.EditText
+import android.view.WindowInsets
+import android.view.WindowManager
+import androidx.core.view.WindowCompat
 import android.webkit.MimeTypeMap
 import android.app.job.JobInfo
 import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Intent
+import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -19,7 +23,10 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
+import android.provider.Settings
 import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONArray
 import java.io.File
@@ -36,6 +43,13 @@ class MainActivity : NativeActivity() {
     private val resolved = mutableMapOf<String, NsdManager.ServiceInfoCallback>()
     private var watching = false
     private var ready = false
+    private val motionPreference = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) = publishMotionPreference()
+    }
+    private fun publishMotionPreference() {
+        val scale = Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+        event("animations", (scale > 0f).toString())
+    }
     private val network = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
             event("meter", (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)).toString())
@@ -46,7 +60,23 @@ class MainActivity : NativeActivity() {
         runOnUiThread { runCatching(action).onFailure { event("error", it.localizedMessage ?: "Android operation failed") } }
         return ""
     }
-    override fun onCreate(state: Bundle?) { super.onCreate(state); window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS) }
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.decorView.setOnApplyWindowInsetsListener { view, insets ->
+            val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            event("insets", "${safe.left} ${safe.top} ${safe.right} ${safe.bottom}")
+            view.onApplyWindowInsets(insets)
+        }
+        window.decorView.requestApplyInsets()
+        contentResolver.registerContentObserver(
+            Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE),
+            false,
+            motionPreference,
+        )
+        publishMotionPreference()
+    }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); if (ready) consumeIntent() }
     private fun consumeIntent() {
         if (intent.action == Intent.ACTION_SEND) {
@@ -68,19 +98,29 @@ class MainActivity : NativeActivity() {
             }.onFailure { event("error", "Could not read shared file: ${it.message}") }
         }.start()
     }
-    fun copyInvitation(link: String) = ui {
-        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("AeroFile invitation", link))
+    fun deviceName(arg: String) = Build.MODEL
+
+    fun copyInvitation(value: String) = ui {
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("AeroFile", value))
+    }
+
+    fun shareInvitation(link: String) = ui {
+        val share = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, link)
+        startActivity(Intent.createChooser(share, null))
     }
     fun editTarget(current: String) = ui {
         val input = EditText(this).apply {
             isSingleLine = true
-            hint = "IP:port or invitation"
+            hint = "IP:port or invitation link"
             setText(current)
             setSelectAllOnFocus(true)
         }
-        AlertDialog.Builder(this).setTitle("Connect to a device").setView(input)
-            .setPositiveButton("Use address") { _, _ -> event("link", input.text.toString()) }
-            .setNegativeButton("Cancel", null).show()
+        val dialog = AlertDialog.Builder(this).setTitle("Address or invitation").setView(input)
+            .setPositiveButton("Done") { _, _ -> event("link", input.text.toString()) }
+            .setNegativeButton("Cancel", null).create()
+        input.requestFocus()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
+        dialog.show()
     }
     fun pickFile(arg: String) = ui {
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 1)
@@ -196,6 +236,7 @@ class MainActivity : NativeActivity() {
         }
     }
     override fun onDestroy(){
+        contentResolver.unregisterContentObserver(motionPreference)
         discovery?.let { nsd.stopServiceDiscovery(it) }
         registration?.let { nsd.unregisterService(it) }
         resolved.values.toList().forEach { nsd.unregisterServiceInfoCallback(it) }

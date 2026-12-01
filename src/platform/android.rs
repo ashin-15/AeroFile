@@ -12,9 +12,14 @@ use jni::{
 };
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, atomic::Ordering},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 static ACTIVITY: Mutex<Option<(JavaVM, GlobalRef)>> = Mutex::new(None);
+static SAFE_INSETS: Mutex<[u32; 4]> = Mutex::new([0; 4]);
+static ANIMATIONS: AtomicBool = AtomicBool::new(false);
 static CORE: OnceLock<Arc<AppCore>> = OnceLock::new();
 static NODE: OnceLock<Arc<Engine>> = OnceLock::new();
 pub fn activity(app: &AndroidApp) {
@@ -58,6 +63,20 @@ fn call(method: &str, arg: &str) -> Result<String> {
     let text = JString::from(value?.l()?);
     Ok(env.get_string(&text)?.into())
 }
+pub fn safe_insets() -> [u32; 4] {
+    *SAFE_INSETS.lock().unwrap()
+}
+pub fn animations_enabled() -> bool {
+    ANIMATIONS.load(Ordering::Relaxed)
+}
+pub fn device_name() -> Option<String> {
+    call("deviceName", "")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+}
+pub fn report_error(node: &Engine, error: String) {
+    node.view.lock().unwrap().android_error = Some(error);
+}
 pub fn pairing_addr(node: &Engine) -> iroh::EndpointAddr {
     node.ep.addr()
 }
@@ -83,28 +102,33 @@ pub fn open(path: &Path) -> Result<()> {
 }
 pub fn copy_invitation(n: &Engine, link: &str) {
     if let Err(e) = call("copyInvitation", link) {
-        n.note(e.to_string());
+        report_error(n, e.to_string());
+    }
+}
+pub fn share_invitation(n: &Engine, link: &str) {
+    if let Err(error) = call("shareInvitation", link) {
+        report_error(n, error.to_string());
     }
 }
 pub fn edit_target(n: &Engine, current: &str) {
     if let Err(e) = call("editTarget", current) {
-        n.note(e.to_string());
+        report_error(n, e.to_string());
     }
 }
 pub fn pick_file(n: &Engine) {
     if let Err(e) = call("pickFile", "") {
-        n.note(e.to_string());
+        report_error(n, e.to_string());
     }
 }
 pub fn scan(n: &Engine) {
     if let Err(e) = call("scanCode", "") {
-        n.note(e.to_string());
+        report_error(n, e.to_string());
     }
 }
 pub fn destination(name: &str, n: &Arc<Engine>) {
     if let Err(e) = call("pickDestination", name) {
         n.view.lock().unwrap().selecting_destination = false;
-        n.note(e.to_string());
+        report_error(n, e.to_string());
     }
 }
 pub struct Discovery {
@@ -137,7 +161,6 @@ pub extern "system" fn Java_sh_aerofile_MainActivity_event(
     kind: JString,
     value: JString,
 ) {
-    let Some(n) = NODE.get() else { return };
     let Ok(kind) = env.get_string(&kind) else {
         return;
     };
@@ -145,11 +168,26 @@ pub extern "system" fn Java_sh_aerofile_MainActivity_event(
         return;
     };
     let value: String = value.into();
-    match kind.to_string_lossy().as_ref() {
+    let kind = kind.to_string_lossy();
+    if kind == "insets" {
+        let mut values = value.split_whitespace().map(str::parse::<u32>);
+        if let (Some(Ok(left)), Some(Ok(top)), Some(Ok(right)), Some(Ok(bottom))) =
+            (values.next(), values.next(), values.next(), values.next())
+        {
+            *SAFE_INSETS.lock().unwrap() = [left, top, right, bottom];
+        }
+        return;
+    }
+    if kind == "animations" {
+        ANIMATIONS.store(value == "true", Ordering::Relaxed);
+        return;
+    }
+    let Some(n) = NODE.get() else { return };
+    match kind.as_ref() {
         "file" => n.view.lock().unwrap().selected_file = Some(value.into()),
         "link" => n.view.lock().unwrap().pasted = Some(value),
         "ad" => n.view.lock().unwrap().advertisement = value,
-        "error" => n.note(value),
+        "error" => report_error(n, value),
         "meter" => n.metering(value == "true"),
         "dest" => answer(
             n,

@@ -59,6 +59,8 @@ pub struct View {
     pub selected_file: Option<PathBuf>,
     #[cfg(target_os = "android")]
     pub pasted: Option<String>,
+    #[cfg(target_os = "android")]
+    pub android_error: Option<String>,
     pub completed: Option<PathBuf>,
     pub paused: bool,
     pub selecting_destination: bool,
@@ -266,6 +268,18 @@ impl Engine {
             *old = value;
             changed
         });
+    }
+    #[cfg(target_os = "android")]
+    pub fn received_name(&self, path: &std::path::Path) -> Option<String> {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT name FROM receipts WHERE path = ? ORDER BY id DESC LIMIT 1",
+                [path.to_str()?],
+                |row| row.get(0),
+            )
+            .ok()
     }
     pub fn allow_meter(&self) {
         self.consent.notify_one();

@@ -1,3 +1,4 @@
+mod appearance;
 #[cfg(not(target_os = "android"))]
 mod desktop_ui;
 #[cfg(not(target_os = "android"))]
