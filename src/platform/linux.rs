@@ -1,0 +1,141 @@
+use crate::engine::{Engine, Peer};
+use anyhow::{Context, Result};
+use mdns_sd::{DaemonEvent, ServiceDaemon, ServiceEvent, ServiceInfo};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+const SERVICE: &str = "_aerofile._udp.local.";
+pub fn pairing_addr(node: &Engine) -> iroh::EndpointAddr {
+    let mut addr = node.ep.addr();
+    if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        let active: std::collections::BTreeSet<_> = interfaces
+            .iter()
+            .filter(|iface| iface.is_oper_up() && !iface.is_loopback())
+            .map(if_addrs::Interface::ip)
+            .collect();
+        addr.addrs.retain(|route| match route {
+            iroh::TransportAddr::Ip(socket) => active.contains(&socket.ip()),
+            _ => true,
+        });
+    }
+    addr
+}
+pub fn root() -> Result<PathBuf> {
+    Ok(directories::ProjectDirs::from("sh", "AeroFile", "AeroFile")
+        .context("No application data directory")?
+        .data_dir()
+        .into())
+}
+pub fn staging_dir(target: &Path, _: &Path) -> Result<tempfile::TempDir> {
+    Ok(tempfile::tempdir_in(
+        target.parent().context("Invalid destination")?,
+    )?)
+}
+pub fn publish(source: &Path, target: &Path) -> Result<()> {
+    std::fs::hard_link(source, target).context("Choose an unused filename in a writable folder")?;
+    Ok(())
+}
+pub fn pick_file(n: &Engine) {
+    if let Some(p) = rfd::FileDialog::new().pick_file() {
+        n.view.lock().unwrap().selected_file = Some(p);
+    }
+}
+pub fn destination(name: &str, n: &Arc<Engine>) {
+    let path = rfd::FileDialog::new().set_file_name(name).save_file();
+    super::answer(n, path);
+}
+pub fn open(path: &Path) -> Result<()> {
+    std::process::Command::new("xdg-open").arg(path).spawn()?;
+    Ok(())
+}
+pub struct Discovery {
+    daemon: ServiceDaemon,
+    info: ServiceInfo,
+}
+impl Discovery {
+    pub fn start(n: Arc<Engine>) -> Result<Self> {
+        let daemon = ServiceDaemon::new()?;
+        let id = n.ep.id().to_string();
+        let name = std::fs::read_to_string("/etc/hostname")
+            .unwrap_or_else(|_| "Linux".into())
+            .trim()
+            .to_owned();
+        let instance = format!("AeroFile-{}", &id[..12]);
+        let info = ServiceInfo::new(
+            SERVICE,
+            &instance,
+            &format!("{instance}.local."),
+            "",
+            n.port,
+            &[("id", id.as_str()), ("name", name.as_str())][..],
+        )?
+        .enable_addr_auto();
+        let browse = daemon.browse(SERVICE)?;
+        let monitor = daemon.monitor()?;
+        let node = n.clone();
+        std::thread::spawn(move || {
+            while let Ok(event) = monitor.recv() {
+                match event {
+                    DaemonEvent::Announce(..)
+                        if node.receiving.load(std::sync::atomic::Ordering::Acquire) =>
+                    {
+                        node.view.lock().unwrap().advertisement = "Discoverable nearby".into()
+                    }
+                    DaemonEvent::Error(e) => {
+                        node.view.lock().unwrap().advertisement = format!("Discovery: {e}")
+                    }
+                    _ => {}
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            while let Ok(event) = browse.recv() {
+                let mut v = n.view.lock().unwrap();
+                match event {
+                    ServiceEvent::ServiceResolved(s) => {
+                        let Some(id) = s
+                            .txt_properties
+                            .get_property_val_str("id")
+                            .and_then(|id| id.parse().ok())
+                        else {
+                            continue;
+                        };
+                        if id == n.ep.id() {
+                            continue;
+                        }
+                        let mut addr = iroh::EndpointAddr::new(id);
+                        for ip in &s.addresses {
+                            addr = addr.with_ip_addr(SocketAddr::new(ip.to_ip_addr(), s.port));
+                        }
+                        v.nearby.insert(
+                            s.fullname.clone(),
+                            Peer {
+                                name: s
+                                    .txt_properties
+                                    .get_property_val_str("name")
+                                    .unwrap_or("Nearby device")
+                                    .into(),
+                                addr,
+                            },
+                        );
+                    }
+                    ServiceEvent::ServiceRemoved(_, key) => {
+                        v.nearby.remove(&key);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Ok(Self { daemon, info })
+    }
+    pub fn advertise(&self, on: bool) -> Result<()> {
+        if on {
+            self.daemon.register(self.info.clone())?;
+        } else {
+            self.daemon.unregister(self.info.get_fullname())?;
+        }
+        Ok(())
+    }
+}
