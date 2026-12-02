@@ -1,16 +1,81 @@
-# AeroFile
+<p align="center">
+  <img src="assets/aerofile.svg" alt="" width="88" height="88">
+</p>
 
-<img src="assets/aerofile.svg" alt="AeroFile logo" width="80" height="80">
+<h1 align="center">AeroFile</h1>
 
-AeroFile sends one file at a time between Linux and Android 14+ devices. Open AeroFile on both devices and enable receiving on the destination. Select that device from Nearby, choose a file, and send. The recipient approves the offer and chooses where to save it. The sender receives a confirmation after the receiver verifies and saves the file.
+<p align="center"><strong>Send files between Linux and Android over your local network.</strong><br>
+Pick a device, share a file, and see when the recipient has saved and verified it.</p>
+
+<p align="center">
+  <a href="#linux"><img src="assets/badges/linux.svg" width="142" height="24" alt="Linux on Wayland and X11"></a>
+  <a href="#android"><img src="assets/badges/android.svg" width="148" height="24" alt="Android 14 and later on ARM64"></a>
+  <a href="https://github.com/ashin-15/AeroFile/actions/workflows/ci.yml"><img src="assets/badges/ci.svg" width="136" height="24" alt="GitHub Actions CI workflow"></a>
+</p>
+
+<p align="center">
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#why-aerofile">Why AeroFile?</a> ·
+  <a href="#send-a-file">Send a file</a> ·
+  <a href="#build-and-run">Build and run</a> ·
+  <a href="#private-relay">Private relay</a>
+</p>
+
+## Screenshots
+
+<table>
+  <thead>
+    <tr><th scope="col">Linux</th><th scope="col">Android</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="center">
+        <img src="assets/screenshots/linux-send.png" width="620" alt="Linux Send view with a file chosen and an Android device listed under Nearby devices"><br>
+        <sub>Choose a file and find a nearby device.</sub><br><br>
+        <img src="assets/screenshots/linux-confirmed.png" width="620" alt="Linux Transfers view showing that the recipient saved and verified the file"><br>
+        <sub>See when the recipient has saved and verified it.</sub>
+      </td>
+      <td align="center">
+        <img src="assets/screenshots/android-receive.png" width="235" alt="Android Receive view with an incoming file request, pairing prompt, and Accept and Decline buttons"><br>
+        <sub>Review the request and choose whether to accept.</sub>
+      </td>
+    </tr>
+  </tbody>
+</table>
+
+*From a Linux-to-Android pilot transfer. The invitation QR code and pairing details are redacted.*
+
+## Why AeroFile?
+
+| Feature | What you get |
+| --- | --- |
+| **Direct local transfers** | Devices that can reach each other on the LAN can share files directly. A relay is optional. |
+| **Nearby discovery and invitations** | Pick a device from Nearby. If it does not appear, use a QR code, an invitation, or the destination's IP address and port. |
+| **Recipient control** | The recipient can review the file, accept or decline it, and choose where to save it. A first connection via a typed address uses a code you compare on both screens. |
+| **Verified delivery** | The sender sees confirmation after the receiver verifies and saves the file. |
+| **Reuse after a disconnect** | Sending and accepting the same file again lets the receiver reuse ranges it already verified. |
+| **Metered-network controls on Android** | Android pauses at a transfer window boundary when it detects a metered connection. You can continue or wait for an unmetered connection. |
+
+AeroFile sends **one file at a time**. Both devices need AeroFile and must stay online during the transfer. Direct transfers require a network that allows the devices to reach each other. A private relay can help when direct routes are unavailable.
+
+## Send a file
+
+1. Open AeroFile on both devices. On the destination, open **Receive** and enable discovery.
+2. On the sender, open **Send**, choose a file, and select the destination under **Nearby devices**. On Android you can also start from another app's share sheet.
+3. Send the file. On the destination, review the incoming request, accept it, and choose where to save the file.
+4. Check **Transfers** on the sender for confirmation that the recipient saved and verified the file.
 
 ## Build and run
+
+### Linux
 
 On Linux, install a Rust toolchain, working Wayland or X11 graphics drivers, and your desktop's XDG file chooser portal. Start AeroFile with `cargo run --locked`. To open with a file preselected, append `-- /path/to/file`.
 
 Run `./scripts/install-local.sh` to build the Linux release and add AeroFile to your application menu. The script installs the executable in `~/.local/bin` and the launcher and icon under `${XDG_DATA_HOME:-~/.local/share}`. Run it again to update the installation.
 
-For Android, use JDK 21, Android SDK Platform 35, NDK 29.0.14206865, and the Rust ARM64 Android target. With `ANDROID_HOME` set, run:
+### Android
+
+Install JDK 21, Android SDK Platform 35, Build Tools 35.0.0, and NDK 29.0.14206865. Set `ANDROID_HOME` to your SDK directory, then run:
 
 ```sh
 rustup target add aarch64-linux-android
