@@ -15,7 +15,23 @@ if [[ $bin_dir != /* || $data_dir != /* || $binary == *[=$'\n\r\t']* ]]; then
     exit 1
 fi
 
-cargo build --release --locked --bin aerofile --target-dir "$target_dir"
+case $# in
+    0)
+        cargo build --release --locked --bin aerofile --target-dir "$target_dir"
+        source_binary="$target_dir/release/aerofile"
+        ;;
+    2)
+        if [[ $1 != --prebuilt || ! -f $2 || ! -x $2 ]]; then
+            printf '%s\n' 'Usage: install-local.sh [--prebuilt EXECUTABLE]' >&2
+            exit 2
+        fi
+        source_binary=$2
+        ;;
+    *)
+        printf '%s\n' 'Usage: install-local.sh [--prebuilt EXECUTABLE]' >&2
+        exit 2
+        ;;
+esac
 
 install -d -- "$bin_dir" "$applications" "$icons"
 stage=$(mktemp -d "$bin_dir/.aerofile-install.XXXXXX")
@@ -38,7 +54,7 @@ if command -v desktop-file-validate >/dev/null; then
     desktop-file-validate "$stage/aerofile.desktop"
 fi
 
-install -m 0755 -- "$target_dir/release/aerofile" "$stage/aerofile"
+install -m 0755 -- "$source_binary" "$stage/aerofile"
 mv -fT -- "$stage/aerofile" "$binary"
 install -m 0644 -- assets/aerofile.svg "$icons/aerofile.svg"
 install -m 0644 -- "$stage/aerofile.desktop" "$applications/aerofile.desktop"

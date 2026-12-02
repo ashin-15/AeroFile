@@ -12,6 +12,15 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        manifestPlaceholders["appLabel"] = "AeroFile"
+    }
+    buildTypes {
+        create("pilot") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".pilot"
+            manifestPlaceholders["appLabel"] = "AeroFile Pilot"
+            matchingFallbacks += "release"
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

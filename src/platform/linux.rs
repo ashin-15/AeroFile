@@ -5,6 +5,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
+    thread::{self, JoinHandle},
 };
 const SERVICE: &str = "_aerofile._udp.local.";
 pub(crate) fn device_name() -> String {
@@ -44,14 +45,27 @@ pub fn publish(source: &Path, target: &Path) -> Result<()> {
     std::fs::hard_link(source, target).context("Choose an unused filename in a writable folder")?;
     Ok(())
 }
-pub fn pick_file(n: &Engine) {
-    if let Some(p) = rfd::FileDialog::new().pick_file() {
-        n.view.lock().unwrap().selected_file = Some(p);
-    }
+pub fn pick_file(n: &Engine) -> JoinHandle<()> {
+    let view = n.view.clone();
+    thread::spawn(move || {
+        if let Some(path) = rfd::FileDialog::new().pick_file() {
+            view.lock().unwrap().selected_file = Some(path);
+        }
+    })
 }
-pub fn destination(name: &str, n: &Arc<Engine>) {
-    let path = rfd::FileDialog::new().set_file_name(name).save_file();
-    super::answer(n, path);
+pub fn destination(name: &str, code: &str, n: &Engine) -> Option<JoinHandle<()>> {
+    // Keep the answer tied to this offer even if its sender disconnects while the picker is open.
+    let request = n
+        .view
+        .lock()
+        .unwrap()
+        .request
+        .take_if(|request| request.code == code)?;
+    let name = name.to_owned();
+    Some(thread::spawn(move || {
+        let path = rfd::FileDialog::new().set_file_name(name).save_file();
+        let _ = request.answer.send(path);
+    }))
 }
 pub fn open(path: &Path) -> Result<()> {
     std::process::Command::new("xdg-open").arg(path).spawn()?;

@@ -19,6 +19,12 @@ rustup target add aarch64-linux-android
 
 The script produces `android/app/build/outputs/apk/debug/app-debug.apk`.
 
+### Pilot builds
+
+Extract the Linux pilot archive, enter its directory, and run `./scripts/install-local.sh --prebuilt ./aerofile`. The installer uses the bundled binary and adds the same application-menu entry as a source install.
+
+Run `./android/build-apk.sh --pilot` to build `android/app/build/outputs/apk/pilot/app-pilot-unsigned.apk` with optimized Rust code. Align and sign it with the Android SDK tools and the pilot signing key before installing. The signed APK appears as **AeroFile Pilot** (`sh.aerofile.pilot`) and can be installed alongside AeroFile. Use the same signing key for pilot updates.
+
 ## Connect and retry
 
 - If Nearby stays empty, enable receiving on the destination and scan or copy its invitation. You can also type its displayed IP address and port. For a new device reached by typed address, compare the code on both screens before allowing the send.

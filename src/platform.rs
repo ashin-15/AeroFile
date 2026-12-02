@@ -6,6 +6,7 @@ pub use linux::*;
 mod android;
 #[cfg(target_os = "android")]
 pub use android::*;
+#[cfg(target_os = "android")]
 fn answer(n: &crate::engine::Engine, path: Option<std::path::PathBuf>) {
     let mut view = n.view.lock().unwrap();
     if !view.selecting_destination {

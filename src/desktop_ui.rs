@@ -100,6 +100,7 @@ pub(crate) struct App {
     hostname: String,
     drop_error: Option<&'static str>,
     last_file: Option<PathBuf>,
+    file_dialog: Option<std::thread::JoinHandle<()>>,
 }
 
 impl App {
@@ -118,6 +119,7 @@ impl App {
             hostname: platform::device_name(),
             drop_error: None,
             last_file: None,
+            file_dialog: None,
         }
     }
 
@@ -213,7 +215,7 @@ impl App {
     }
 
     fn file_card(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         width: f32,
         state: &DesktopView,
@@ -250,8 +252,11 @@ impl App {
                 } else {
                     "Browse files…"
                 };
-                if ui.add(primary(label)).clicked() {
-                    platform::pick_file(node);
+                if ui
+                    .add_enabled(self.file_dialog.is_none(), primary(label))
+                    .clicked()
+                {
+                    self.file_dialog = Some(platform::pick_file(node));
                 }
                 if let Some(error) = state.drop_error {
                     ui.colored_label(RED, error);
@@ -407,7 +412,7 @@ impl App {
         card(ui, ui.available_width(), PANEL, BORDER, |ui| {
             heading(ui, "Incoming requests");
             if let Some(request) = &state.request {
-                self.incoming(ui, request, state.selecting_destination, node);
+                self.incoming(ui, request, self.file_dialog.is_some(), node);
             } else {
                 muted(ui, "No pending requests.");
             }
@@ -504,9 +509,10 @@ impl App {
                     return;
                 }
                 self.remember_sender = false;
-                node.view.lock().unwrap().selecting_destination = true;
-                platform::destination(&request.name, node);
-                self.page = Page::Transfers;
+                self.file_dialog = platform::destination(&request.name, &request.code, node);
+                if self.file_dialog.is_some() {
+                    self.page = Page::Transfers;
+                }
             }
             if ui.add_enabled(!choosing, Button::new("Decline")).clicked() {
                 self.remember_sender = false;
@@ -709,6 +715,13 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let node = self.core.node.clone();
         ctx.request_repaint_after(Duration::from_millis(200));
+        if self
+            .file_dialog
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            self.file_dialog = None;
+        }
 
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
         let mut drop_error = None;
@@ -845,7 +858,6 @@ struct DesktopView {
     completed: Option<PathBuf>,
     paused: bool,
     busy: bool,
-    selecting_destination: bool,
     trust_target: Option<EndpointAddr>,
     verify_sender: bool,
 }
@@ -869,7 +881,6 @@ impl From<&View> for DesktopView {
             completed: view.completed.clone(),
             paused: view.paused,
             busy: false,
-            selecting_destination: view.selecting_destination,
             trust_target: view.trust_target.clone(),
             verify_sender: view.verify_sender.is_some(),
         }
