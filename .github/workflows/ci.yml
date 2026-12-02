@@ -35,9 +35,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Install Android SDK and Rust target
+      - name: Verify Android SDK and install Rust target
         run: |
-          sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;29.0.14206865'
+          for sdk_file in platforms/android-35/android.jar build-tools/35.0.0/aapt2 ndk/29.0.14206865/source.properties; do
+            if [[ ! -f "$ANDROID_HOME/$sdk_file" ]]; then
+              echo "::error::Missing Android SDK component: $sdk_file"
+              exit 1
+            fi
+          done
           rustup toolchain install stable --profile minimal --target aarch64-linux-android
       - name: Build debug APK
         env:
