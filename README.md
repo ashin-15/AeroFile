@@ -5,7 +5,7 @@
 <h1 align="center">AeroFile</h1>
 
 <p align="center"><strong>Send files between Linux and Android over your local network.</strong><br>
-Pick a device, share a file, and see when the recipient has saved and verified it.</p>
+Pick a device, share files, and see when the recipient has saved and verified them.</p>
 
 <p align="center">
   <a href="#linux"><img src="assets/badges/linux.svg" width="142" height="24" alt="Linux on Wayland and X11"></a>
@@ -16,7 +16,7 @@ Pick a device, share a file, and see when the recipient has saved and verified i
 <p align="center">
   <a href="#screenshots">Screenshots</a> ·
   <a href="#why-aerofile">Why AeroFile?</a> ·
-  <a href="#send-a-file">Send a file</a> ·
+  <a href="#send-files">Send files</a> ·
   <a href="#build-and-run">Build and run</a> ·
   <a href="#private-relay">Private relay</a>
 </p>
@@ -51,25 +51,25 @@ Pick a device, share a file, and see when the recipient has saved and verified i
 | --- | --- |
 | **Direct local transfers** | Devices that can reach each other on the LAN can share files directly. A relay is optional. |
 | **Nearby discovery and invitations** | Pick a device from Nearby. If it does not appear, use a QR code, an invitation, or the destination's IP address and port. |
-| **Recipient control** | The recipient can review the file, accept or decline it, and choose where to save it. A first connection via a typed address uses a code you compare on both screens. |
-| **Verified delivery** | The sender sees confirmation after the receiver verifies and saves the file. |
-| **Reuse after a disconnect** | Sending and accepting the same file again lets the receiver reuse ranges it already verified. |
+| **Recipient control** | The recipient can review the file list, accept or decline the transfer, and choose one destination. A first connection via a typed address uses a code you compare on both screens. |
+| **Verified delivery** | The sender sees confirmation after the receiver verifies and saves each file. |
+| **Resume a batch** | Reopen Transfers and select **Resume**. AeroFile skips saved files and reuses verified portions of unfinished files. |
 | **Metered-network controls on Android** | Android pauses at a transfer window boundary when it detects a metered connection. You can continue or wait for an unmetered connection. |
 
-AeroFile sends **one file at a time**. Both devices need AeroFile and must stay online during the transfer. Direct transfers require a network that allows the devices to reach each other. A private relay can help when direct routes are unavailable.
+AeroFile supports up to **256 files per batch**. Both devices need a batch-capable version for multi-file sends. Direct transfers require a network that allows the devices to reach each other. A private relay can help when direct routes are unavailable.
 
-## Send a file
+## Send files
 
 1. Open AeroFile on both devices. On the destination, open **Receive** and enable discovery.
-2. On the sender, open **Send**, choose a file, and select the destination under **Nearby devices**. On Android you can also start from another app's share sheet.
-3. Send the file. On the destination, review the incoming request, accept it, and choose where to save the file.
-4. Check **Transfers** on the sender for confirmation that the recipient saved and verified the file.
+2. On the sender, open **Send** and choose one or more files. On Linux, you can also drop files into the window. On Android, you can share them from another app.
+3. Review the selection, pick a device, and send. The recipient approves the batch once and chooses one folder. On Android, choose a writable on-device folder, such as a subfolder under Documents.
+4. Check **Transfers** for confirmation. If a batch is interrupted, enable receiving on the recipient again and select **Resume** on the sender.
 
 ## Build and run
 
 ### Linux
 
-On Linux, install a Rust toolchain, working Wayland or X11 graphics drivers, and your desktop's XDG file chooser portal. Start AeroFile with `cargo run --locked`. To open with a file preselected, append `-- /path/to/file`.
+On Linux, install a Rust toolchain, working Wayland or X11 graphics drivers, and your desktop's XDG file chooser portal. Start AeroFile with `cargo run --locked`. To open with a file preselected, append `-- /path/to/file`. Desktop drag-and-drop uses X11, including XWayland on Wayland desktops. Set `AEROFILE_NATIVE_WAYLAND=1` to use native Wayland with the file picker.
 
 Run `./scripts/install-local.sh` to build the Linux release and add AeroFile to your application menu. The script installs the executable in `~/.local/bin` and the launcher and icon under `${XDG_DATA_HOME:-~/.local/share}`. Run it again to update the installation.
 
@@ -95,7 +95,7 @@ Run `./android/build-apk.sh --pilot` to build `android/app/build/outputs/apk/pil
 - If Nearby stays empty, enable receiving on the destination and scan or copy its invitation. You can also type its displayed IP address and port. For a new device reached by typed address, compare the code on both screens before allowing the send.
 - A LAN invitation needs a network that allows the devices to talk directly. A guest network with client isolation may require the relay.
 - Android pauses at a transfer window boundary when it detects a metered network. The user can continue on mobile data or wait for an unmetered network.
-- After a disconnect that ends the connection, send and accept the same file again. The receiver reuses verified ranges from its local blob store. Android source files selected through the picker or Sharesheet are staged locally for the current app session.
+- After an interrupted single-file transfer, send and accept the same file again to reuse verified ranges. For a batch, use **Resume** in Transfers. Pending batch data is retained for seven days.
 - Linux saves to an unused filename in a destination that supports hard links. Android saves through the system document picker.
 
 Linux listens on TCP and UDP port 41735 by default. Override it with `AEROFILE_PORT` when running a second instance. If your Linux firewall blocks incoming connections, allow this port from the other device or your trusted LAN. TCP serves manual address lookup and UDP carries the direct connection.
@@ -114,6 +114,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-The transfer test uses real loopback TCP and UDP sockets. It exercises address lookup, invitation parsing, code confirmation, a metered pause, and verification of the received file.
+The transfer tests use real loopback TCP and UDP sockets. They cover pairing, metered pauses, multi-file delivery, filename conflicts, and replay of a save interrupted before confirmation.
+
+Compare batch and single-file throughput locally with `cargo test --release --locked compares_batch_and_legacy_throughput -- --ignored --nocapture`. The benchmark uses 256 small files and a mixed 2 GiB batch. Use a temporary directory with several GiB of free space.
 
 To test the private relay on loopback, point `AEROFILE_TEST_RELAY` at the server binary and run `cargo test --locked forwards_transfer_through_allowlisted_relay -- --ignored`. The test disables direct routes, verifies the saved bytes, and checks that an endpoint outside the allowlist stays offline.

@@ -1,7 +1,7 @@
 use crate::{
     AppCore,
     appearance::{paint_logo, size_label},
-    engine::{Engine, View, invite, resolve},
+    engine::{Engine, SelectedFile, View, invite, resolve},
     platform,
 };
 use eframe::egui::{
@@ -98,8 +98,7 @@ pub(crate) struct App {
     qr: Option<(String, egui::TextureHandle)>,
     copied_until: Option<Instant>,
     hostname: String,
-    drop_error: Option<&'static str>,
-    last_file: Option<PathBuf>,
+    drop_worker: Option<std::thread::JoinHandle<()>>,
     file_dialog: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -117,8 +116,7 @@ impl App {
             qr: None,
             copied_until: None,
             hostname: platform::device_name(),
-            drop_error: None,
-            last_file: None,
+            drop_worker: None,
             file_dialog: None,
         }
     }
@@ -219,7 +217,7 @@ impl App {
         ui: &mut egui::Ui,
         width: f32,
         state: &DesktopView,
-        node: &Engine,
+        node: &Arc<Engine>,
         hovered: bool,
     ) {
         let fill = if hovered {
@@ -235,22 +233,35 @@ impl App {
             |ui| {
                 ui.set_min_height(if compact_window(ui.ctx()) { 96. } else { 154. });
                 paint_contours(ui);
-                heading(ui, "Choose a file");
-                if let Some(path) = &state.file {
-                    file_name(ui, path);
-                    match path.metadata() {
-                        Ok(metadata) => muted(ui, size_label(metadata.len())),
-                        Err(_) => {
-                            ui.colored_label(RED, "File unavailable");
-                        }
+                heading(ui, "Choose files");
+                if state.files.is_empty() {
+                    muted(ui, "Drop files here or browse your device.");
+                } else {
+                    let total = state
+                        .files
+                        .iter()
+                        .fold(0u64, |total, file| total.saturating_add(file.size));
+                    muted(
+                        ui,
+                        format!("{} selected · {}", state.files.len(), size_label(total)),
+                    );
+                    for file in &state.files {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button("Remove")
+                                .on_hover_text(file.path.display().to_string())
+                                .clicked()
+                            {
+                                node.view.lock().unwrap().remove_file(&file.path);
+                            }
+                            file_name(ui, &file.path);
+                        });
                     }
-                } else {
-                    muted(ui, "Drop a file here or browse your device.");
                 }
-                let label = if state.file.is_some() {
-                    "Change file…"
-                } else {
+                let label = if state.files.is_empty() {
                     "Browse files…"
+                } else {
+                    "Add files…"
                 };
                 if ui
                     .add_enabled(self.file_dialog.is_none(), primary(label))
@@ -258,8 +269,8 @@ impl App {
                 {
                     self.file_dialog = Some(platform::pick_file(node));
                 }
-                if let Some(error) = state.drop_error {
-                    ui.colored_label(RED, error);
+                if !state.selection_notice.is_empty() {
+                    ui.colored_label(AMBER, &state.selection_notice);
                 }
             },
         );
@@ -301,13 +312,19 @@ impl App {
                     ..Default::default()
                 });
             }
-            let file = state.file.as_ref().filter(|path| path.is_file());
-            let ready =
-                file.is_some() && self.recipient.is_some() && nearby_available && !state.busy;
-            if ui
-                .add_enabled(ready, primary("Send file  \u{f1d8}"))
-                .clicked()
-                && let (Some(path), Some(recipient)) = (file, &self.recipient)
+            let ready = !state.files.is_empty()
+                && self.recipient.is_some()
+                && nearby_available
+                && !state.busy
+                && self.drop_worker.is_none()
+                && self.file_dialog.is_none();
+            let label = if state.files.len() == 1 {
+                "Send file"
+            } else {
+                "Send files"
+            };
+            if ui.add_enabled(ready, primary(label)).clicked()
+                && let Some(recipient) = &self.recipient
             {
                 let (addr, route, verify) = match recipient {
                     Recipient::Nearby(addr) => (
@@ -322,7 +339,7 @@ impl App {
                     Recipient::Remembered(route) => (None, Some(route.clone()), false),
                     Recipient::Manual { addr, verify } => (Some(addr.clone()), None, *verify),
                 };
-                let path = path.clone();
+                let paths = state.files.iter().map(|file| file.path.clone()).collect();
                 let node = node.clone();
                 node.note("Preparing to send");
                 self.core.rt.spawn(async move {
@@ -332,7 +349,7 @@ impl App {
                             (_, Some(route)) => resolve(&route).await?,
                             _ => anyhow::bail!("Select a device to send this file"),
                         };
-                        node.clone().send(addr, path, verify).await
+                        node.send_selection(addr, paths, verify).await
                     }
                     .await;
                     if let Err(error) = result {
@@ -483,6 +500,9 @@ impl App {
         node: &Arc<Engine>,
     ) {
         ui.add(egui::Label::new(bold(&request.name, 16.)).wrap());
+        for file in &request.files {
+            muted(ui, format!("{} · {}", file.name, size_label(file.size)));
+        }
         let sender = request.peer.to_string();
         muted(
             ui,
@@ -523,7 +543,8 @@ impl App {
         });
     }
 
-    fn transfers_page(&self, ui: &mut egui::Ui, state: &DesktopView, node: &Engine) {
+    fn transfers_page(&self, ui: &mut egui::Ui, state: &DesktopView, node: &Arc<Engine>) {
+        crate::batch_actions(ui, &self.core.rt, node, &state.resumable);
         card(ui, ui.available_width(), PANEL, BORDER, |ui| {
             heading(ui, "Transfer activity");
             if state.notice.is_empty() {
@@ -723,26 +744,30 @@ impl eframe::App for App {
             self.file_dialog = None;
         }
 
+        if self
+            .drop_worker
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            self.drop_worker = None;
+        }
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
-        let mut drop_error = None;
         if !dropped.is_empty() {
-            match dropped.as_slice() {
-                [file] if file.path.as_ref().is_some_and(|path| path.is_file()) => {
-                    node.view.lock().unwrap().selected_file = file.path.clone();
+            let count = dropped.len();
+            let paths: Vec<_> = dropped.into_iter().filter_map(|file| file.path).collect();
+            let missing = count - paths.len();
+            let node = node.clone();
+            let previous = self.drop_worker.take();
+            self.drop_worker = Some(std::thread::spawn(move || {
+                if let Some(previous) = previous {
+                    let _ = previous.join();
                 }
-                _ => drop_error = Some("Drop one regular file at a time."),
-            }
+                node.add_files(paths, missing);
+            }));
             self.page = Page::Send;
         }
 
         let mut state = DesktopView::from(&*node.view.lock().unwrap());
-        if drop_error.is_some() {
-            self.drop_error = drop_error;
-        } else if state.file != self.last_file {
-            self.drop_error = None;
-        }
-        self.last_file.clone_from(&state.file);
-        state.drop_error = self.drop_error;
         state.busy = node.slot.available_permits() == 0;
         if self.request_peer != state.request.as_ref().map(|request| request.peer) {
             self.request_peer = state.request.as_ref().map(|request| request.peer);
@@ -841,6 +866,7 @@ impl eframe::App for App {
 
 struct Incoming {
     name: String,
+    files: Vec<crate::engine::Offer>,
     size: u64,
     peer: EndpointId,
     code: String,
@@ -848,8 +874,9 @@ struct Incoming {
 
 struct DesktopView {
     peers: Vec<crate::engine::Peer>,
-    file: Option<PathBuf>,
-    drop_error: Option<&'static str>,
+    files: Vec<SelectedFile>,
+    selection_notice: String,
+    resumable: Vec<(String, String)>,
     notice: String,
     ad: String,
     request: Option<Incoming>,
@@ -866,12 +893,14 @@ impl From<&View> for DesktopView {
     fn from(view: &View) -> Self {
         Self {
             peers: view.nearby.values().cloned().collect(),
-            file: view.selected_file.clone(),
-            drop_error: None,
+            files: view.files.clone(),
+            selection_notice: view.selection_notice.clone(),
+            resumable: view.resumable.clone(),
             notice: view.notice.clone(),
             ad: view.advertisement.clone(),
             request: view.request.as_ref().map(|request| Incoming {
                 name: request.offer.name.clone(),
+                files: request.files.clone(),
                 size: request.offer.size,
                 peer: request.peer,
                 code: request.code.clone(),

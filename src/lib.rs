@@ -39,7 +39,7 @@ fn launch(options: eframe::NativeOptions) -> eframe::Result {
             if let Some(path) = std::env::args_os().nth(1) {
                 let path = std::path::absolute(path)?;
                 if path.is_file() {
-                    core.node.view.lock().unwrap().selected_file = Some(path);
+                    core.node.add_files(vec![path], 0);
                 } else {
                     core.node.note("The supplied path is not a regular file");
                 }
@@ -70,5 +70,38 @@ fn android_main(app: android_activity::AndroidApp) {
     };
     if let Err(e) = launch(options) {
         eprintln!("AeroFile: {e}");
+    }
+}
+
+fn batch_actions(
+    ui: &mut eframe::egui::Ui,
+    rt: &tokio::runtime::Runtime,
+    node: &Arc<engine::Engine>,
+    batches: &[(String, String)],
+) {
+    for (id, label) in batches {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(label);
+            let idle = node.slot.available_permits() > 0;
+            for (label, resume) in [("Resume", true), ("Discard", false)] {
+                if ui
+                    .add_enabled(idle, eframe::egui::Button::new(label))
+                    .clicked()
+                {
+                    let id = id.clone();
+                    let node = node.clone();
+                    rt.spawn(async move {
+                        let result = if resume {
+                            node.resume_batch(id).await
+                        } else {
+                            node.discard_batch(&id)
+                        };
+                        if let Err(error) = result {
+                            node.note(format!("{error:#}"));
+                        }
+                    });
+                }
+            }
+        });
     }
 }

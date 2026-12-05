@@ -1,4 +1,3 @@
-use super::answer;
 use crate::{
     AppCore,
     engine::{Engine, Peer},
@@ -45,8 +44,15 @@ pub(crate) fn core() -> Result<Arc<AppCore>> {
     Ok(CORE.get_or_init(|| c).clone())
 }
 fn call(method: &str, arg: &str) -> Result<String> {
-    let guard = ACTIVITY.lock().unwrap();
-    let (vm, obj) = guard.as_ref().context("Activity unavailable")?;
+    let (vm, obj) = {
+        let guard = ACTIVITY.lock().unwrap();
+        let (vm, obj) = guard.as_ref().context("Activity unavailable")?;
+        // The Java VM lives for the process. The GlobalRef keeps this Activity alive for the call.
+        (
+            unsafe { JavaVM::from_raw(vm.get_java_vm_pointer()) }?,
+            obj.clone(),
+        )
+    };
     let mut env = vm.attach_current_thread()?;
     let arg = env.new_string(arg)?;
     let value = env.call_method(
@@ -125,8 +131,12 @@ pub fn scan(n: &Engine) {
         report_error(n, e.to_string());
     }
 }
-pub fn destination(name: &str, n: &Arc<Engine>) {
-    if let Err(e) = call("pickDestination", name) {
+pub fn destination(name: &str, code: &str, batch: bool, n: &Arc<Engine>) {
+    let args = serde_json::to_string(&(name, code, batch));
+    if let Err(e) = args
+        .map_err(anyhow::Error::from)
+        .and_then(|args| call("pickDestination", &args))
+    {
         n.view.lock().unwrap().selecting_destination = false;
         report_error(n, e.to_string());
     }
@@ -184,19 +194,26 @@ pub extern "system" fn Java_sh_aerofile_MainActivity_event(
     }
     let Some(n) = NODE.get() else { return };
     match kind.as_ref() {
-        "file" => n.view.lock().unwrap().selected_file = Some(value.into()),
+        "files" => {
+            if let Ok(paths) = serde_json::from_str::<Vec<PathBuf>>(&value) {
+                n.add_files(paths, 0);
+            }
+        }
         "link" => n.view.lock().unwrap().pasted = Some(value),
         "ad" => n.view.lock().unwrap().advertisement = value,
         "error" => report_error(n, value),
         "meter" => n.metering(value == "true"),
-        "dest" => answer(
-            n,
-            if value.is_empty() {
-                None
-            } else {
-                Some(value.into())
-            },
-        ),
+        "dest" => {
+            if let Ok((code, path)) = serde_json::from_str::<(String, String)>(&value) {
+                let mut view = n.view.lock().unwrap();
+                if view.selecting_destination
+                    && let Some(req) = view.request.take_if(|req| req.code == code)
+                {
+                    view.selecting_destination = false;
+                    let _ = req.answer.send((!path.is_empty()).then(|| path.into()));
+                }
+            }
+        }
         "lost" => {
             n.view.lock().unwrap().nearby.remove(&value);
         }
@@ -230,5 +247,80 @@ pub extern "system" fn Java_sh_aerofile_TransferJob_active(_: JNIEnv, _: JClass)
 pub extern "system" fn Java_sh_aerofile_TransferJob_stopped(_: JNIEnv, _: JClass, _reason: jint) {
     if let Some(n) = NODE.get() {
         n.interrupt_job();
+    }
+}
+
+fn folder_uri(folder: &Path) -> Result<&str> {
+    folder.to_str().context("Invalid Android folder URI")
+}
+
+pub fn check_batch_folder(folder: &Path) -> Result<()> {
+    call("checkBatchFolder", folder_uri(folder)?)?;
+    Ok(())
+}
+
+pub fn batch_stage(_: &Path, root: &Path, key: &str) -> Result<PathBuf> {
+    let dir = root.join("batch-receive");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(key))
+}
+
+pub fn batch_clear_stage(stage: &Path) {
+    let _ = std::fs::remove_file(stage);
+}
+
+pub fn batch_target(folder: &Path, name: &str) -> Result<String> {
+    let names: std::collections::HashSet<String> =
+        serde_json::from_str(&call("batchNames", folder_uri(folder)?)?)?;
+    super::available_name(name, |candidate| Ok(names.contains(candidate)))
+}
+
+pub fn batch_reconcile(
+    folder: &Path,
+    stage: &Path,
+    name: &str,
+    key: &str,
+) -> Result<Option<PathBuf>> {
+    let uri = call(
+        "reconcileBatchFile",
+        &serde_json::to_string(&(folder_uri(folder)?, stage, name, key))?,
+    )?;
+    Ok((!uri.is_empty()).then(|| uri.into()))
+}
+
+pub fn batch_publish(folder: &Path, stage: &Path, name: &str, key: &str) -> Result<PathBuf> {
+    std::fs::File::open(stage)?.sync_all()?;
+    let uri = call(
+        "publishBatchFile",
+        &serde_json::to_string(&(folder_uri(folder)?, stage, name, key))?,
+    )?;
+    ensure!(!uri.is_empty(), "Could not verify the saved document");
+    Ok(uri.into())
+}
+
+pub async fn import_batch_file(
+    store: &iroh_blobs::store::fs::FsStore,
+    batch: &Path,
+    index: usize,
+    path: &Path,
+) -> Result<iroh_blobs::Hash> {
+    use iroh_blobs::{
+        BlobFormat,
+        api::{blobs::AddPathOptions, proto::ImportMode},
+    };
+    let held = batch.join(format!("source-{index}"));
+    // Kotlin gives us a private, immutable file. A hard link keeps its bytes alive
+    // across restart or cache eviction without another full copy.
+    if tokio::fs::hard_link(path, &held).await.is_ok() {
+        Ok(store
+            .add_path_with_opts(AddPathOptions {
+                path: held,
+                format: BlobFormat::Raw,
+                mode: ImportMode::TryReference,
+            })
+            .await?
+            .hash)
+    } else {
+        Ok(store.add_path(path).await?.hash)
     }
 }

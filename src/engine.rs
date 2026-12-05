@@ -29,6 +29,9 @@ use tokio::{
     time::timeout,
 };
 
+mod batch;
+pub use batch::SelectedFile;
+
 const ALPN: &[u8] = b"aerofile/offer/1";
 const WINDOW: u64 = 1024 * 1024;
 #[derive(Clone, Debug)]
@@ -36,7 +39,7 @@ pub struct Peer {
     pub name: String,
     pub addr: EndpointAddr,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
     pub name: String,
     pub size: u64,
@@ -44,6 +47,7 @@ pub struct Offer {
 }
 pub struct Request {
     pub offer: Offer,
+    pub files: Vec<Offer>,
     pub peer: EndpointId,
     pub code: String,
     pub answer: oneshot::Sender<Option<PathBuf>>,
@@ -56,7 +60,9 @@ pub struct View {
     pub request: Option<Request>,
     pub progress: Option<(u64, u64)>,
     pub code: String,
-    pub selected_file: Option<PathBuf>,
+    pub files: Vec<SelectedFile>,
+    pub selection_notice: String,
+    pub resumable: Vec<(String, String)>,
     #[cfg(target_os = "android")]
     pub pasted: Option<String>,
     #[cfg(target_os = "android")]
@@ -169,6 +175,7 @@ impl Engine {
             "INSERT OR IGNORE INTO identity VALUES(1,?1)",
             [rand::random::<[u8; 32]>().as_slice()],
         )?;
+        batch::initialize(&db)?;
         let completed = db.query_row(
             "SELECT path FROM receipts ORDER BY id DESC LIMIT 1",
             [],
@@ -182,7 +189,7 @@ impl Engine {
         let builder = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::from_bytes(&key))
             .relay_mode(mode)
-            .alpns(vec![ALPN.into()]);
+            .alpns(vec![ALPN.into(), batch::ALPN.into()]);
         let ep = match local_port {
             Some(port) => builder.bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))?,
             None => builder.clear_ip_transports(),
@@ -213,6 +220,8 @@ impl Engine {
             consent: Default::default(),
             stop_job: Default::default(),
         });
+        node.expire_batches()?;
+        node.refresh_batches()?;
         if let Some(lookup) = lookup {
             let n = node.clone();
             tokio::spawn(async move {
@@ -243,7 +252,11 @@ impl Engine {
                     let _permit = permit;
                     if let Err(e) = async {
                         let conn = timeout(Duration::from_secs(10), incoming).await??;
-                        n.receive(conn).await
+                        if conn.alpn() == batch::ALPN {
+                            n.receive_batch(conn).await
+                        } else {
+                            n.receive(conn).await
+                        }
                     }
                     .await
                     {
@@ -367,6 +380,7 @@ impl Engine {
         let (answer, decision) = oneshot::channel();
         self.view.lock().unwrap().request = Some(Request {
             offer,
+            files: Vec::new(),
             peer,
             code: code(&conn)?,
             answer,
@@ -520,43 +534,7 @@ impl Engine {
                 let BlobRequest::Get(req) = pair.read_request().await? else {
                     bail!("Unexpected file request")
                 };
-                ensure!(
-                    req.hash == offer.hash && req.ranges.is_blob(),
-                    "Unexpected content request"
-                );
-                let requested = req
-                    .ranges
-                    .iter_non_empty_infinite()
-                    .next()
-                    .context("Missing content range")?
-                    .1;
-                let limit = ChunkNum(offer.size.div_ceil(1024));
-                let bytes = if offer.size == 0 {
-                    0
-                } else {
-                    let within_file: ChunkRanges =
-                        requested.intersection(&ChunkRanges::from(..limit));
-                    ensure!(
-                        requested == &within_file,
-                        "Requested range exceeds file size"
-                    );
-                    let chunks = within_file
-                        .iter()
-                        .map(|range| match range {
-                            range_collections::range_set::RangeSetRange::Range(range) => {
-                                range.end.0 - range.start.0
-                            }
-                            range_collections::range_set::RangeSetRange::RangeFrom(_) => {
-                                unreachable!("Bounded by file size")
-                            }
-                        })
-                        .sum::<u64>();
-                    ensure!(
-                        chunks <= WINDOW / 1024,
-                        "Requested range exceeds transfer window"
-                    );
-                    chunks * 1024
-                };
+                let bytes = requested_bytes(&req, &offer)?;
                 self.view.lock().unwrap().progress = Some((bytes_sent, offer.size));
                 tokio::select! {
                     result = self.network_gate(&mut allowed) => result?,
@@ -577,6 +555,44 @@ impl Engine {
         }
         Ok(())
     }
+}
+fn requested_bytes(req: &GetRequest, offer: &Offer) -> Result<u64> {
+    ensure!(
+        req.hash == offer.hash && req.ranges.is_blob(),
+        "Unexpected content request"
+    );
+    let requested = req
+        .ranges
+        .iter_non_empty_infinite()
+        .next()
+        .context("Missing content range")?
+        .1;
+    let limit = ChunkNum(offer.size.div_ceil(1024));
+    Ok(if offer.size == 0 {
+        0
+    } else {
+        let within_file: ChunkRanges = requested.intersection(&ChunkRanges::from(..limit));
+        ensure!(
+            requested == &within_file,
+            "Requested range exceeds file size"
+        );
+        let chunks = within_file
+            .iter()
+            .map(|range| match range {
+                range_collections::range_set::RangeSetRange::Range(range) => {
+                    range.end.0 - range.start.0
+                }
+                range_collections::range_set::RangeSetRange::RangeFrom(_) => {
+                    unreachable!("Bounded by file size")
+                }
+            })
+            .sum::<u64>();
+        ensure!(
+            chunks <= WINDOW / 1024,
+            "Requested range exceeds transfer window"
+        );
+        chunks * 1024
+    })
 }
 struct Slot(Arc<Engine>);
 impl Drop for Slot {

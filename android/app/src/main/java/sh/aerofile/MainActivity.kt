@@ -25,11 +25,16 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
 import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONArray
 import java.io.File
+import java.io.InputStream
+import java.security.MessageDigest
+import java.util.concurrent.Executors
 
 class MainActivity : NativeActivity() {
     companion object {
@@ -43,6 +48,9 @@ class MainActivity : NativeActivity() {
     private val resolved = mutableMapOf<String, NsdManager.ServiceInfoCallback>()
     private var watching = false
     private var ready = false
+    private val sources = Executors.newSingleThreadExecutor()
+    private var destinationCode: String? = null
+    private val batchLimit = 256
     private val motionPreference = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) = publishMotionPreference()
     }
@@ -79,24 +87,66 @@ class MainActivity : NativeActivity() {
     }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); if (ready) consumeIntent() }
     private fun consumeIntent() {
-        if (intent.action == Intent.ACTION_SEND) {
-            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)?.let(::stage)
-                ?: intent.getStringExtra(Intent.EXTRA_TEXT)?.let { event("link", it) }
-            intent.action = null
+        val shared = intent
+        when (shared.action) {
+            Intent.ACTION_SEND -> {
+                val stream = shared.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                if (stream != null) stage(listOf(stream))
+                else shared.getStringExtra(Intent.EXTRA_TEXT)?.let { event("link", it) }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val streams = shared.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                stage(streams.orEmpty().ifEmpty { selectionUris(shared) })
+            }
+        }
+        if (shared.action == Intent.ACTION_SEND || shared.action == Intent.ACTION_SEND_MULTIPLE) {
+            shared.action = null
         }
     }
-    private fun stage(uri: Uri) {
-        Thread {
-            runCatching {
-                val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                    if (it.moveToFirst()) it.getString(0) else null
-                }?.substringAfterLast('/')?.takeUnless { it.isBlank() || it == "." || it == ".." } ?: "shared-file"
-                val dir = File(cacheDir, java.util.UUID.randomUUID().toString()).apply { mkdirs() }
-                val file = File(dir, name)
-                requireNotNull(contentResolver.openInputStream(uri)).use { input -> file.outputStream().use { input.copyTo(it) } }
-                event("file", file.absolutePath)
-            }.onFailure { event("error", "Could not read shared file: ${it.message}") }
-        }.start()
+
+    private fun selectionUris(data: Intent): List<Uri> = buildList {
+        data.data?.let(::add)
+        data.clipData?.let { clip ->
+            for (index in 0 until clip.itemCount) clip.getItemAt(index).uri?.let(::add)
+        }
+    }
+
+    private fun stage(uris: List<Uri>) {
+        val distinct = uris.filter { it.scheme == "content" }.distinct()
+        if (distinct.isEmpty()) {
+            event("error", "No readable files were selected")
+            return
+        }
+        sources.execute {
+            val paths = mutableListOf<String>()
+            var failed = 0
+            for (uri in distinct.take(batchLimit)) {
+                var dir: File? = null
+                runCatching {
+                    val rawName = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                        if (it.moveToFirst()) it.getString(0) else null
+                    }
+                    val name = rawName?.substringAfterLast('/')?.filterNot { it.isISOControl() || it == '\\' }
+                        ?.takeUnless { it.isBlank() || it == "." || it == ".." || it.toByteArray().size > 255 }
+                        ?: "shared-file"
+                    val destination = File(cacheDir, "source-" + java.util.UUID.randomUUID())
+                    dir = destination
+                    check(destination.mkdir())
+                    val file = File(destination, name)
+                    requireNotNull(contentResolver.openInputStream(uri)).use { input ->
+                        file.outputStream().use { output -> input.copyTo(output, 64 * 1024) }
+                    }
+                    paths.add(file.absolutePath)
+                }.onFailure {
+                    dir?.deleteRecursively()
+                    failed++
+                }
+            }
+            if (paths.isNotEmpty()) event("files", JSONArray(paths).toString())
+            if (failed > 0 || distinct.size > batchLimit) {
+                event("error", "Added ${paths.size} files. ${failed + (distinct.size - batchLimit).coerceAtLeast(0)} could not be added.")
+            }
+        }
     }
     fun deviceName(arg: String) = Build.MODEL
 
@@ -123,34 +173,147 @@ class MainActivity : NativeActivity() {
         dialog.show()
     }
     fun pickFile(arg: String) = ui {
-        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 1)
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), 1)
     }
     fun scanCode(arg: String) = ui {
         startActivityForResult(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setPrompt("Scan AeroFile pairing QR").createScanIntent(this), 3)
     }
-    fun pickDestination(name: String) = ui {
+    fun pickDestination(args: String) = ui {
+        val selection = JSONArray(args)
+        val name = selection.getString(0)
+        val code = selection.getString(1)
+        val batch = selection.getBoolean(2)
+        check(destinationCode == null) { "Finish the open destination picker first" }
         val extension = name.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
-        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
-            .addCategory(Intent.CATEGORY_OPENABLE)
-            .setType(mime)
-            .putExtra(Intent.EXTRA_TITLE, name)
-        startActivityForResult(intent, 2)
+        val intent = if (batch) {
+            Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+        } else {
+            Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(mime).putExtra(Intent.EXTRA_TITLE, name)
+        }
+        destinationCode = code
+        try {
+            startActivityForResult(intent, if (batch) 4 else 2)
+        } catch (error: Exception) {
+            destinationCode = null
+            event("dest", JSONArray(listOf(code, "")).toString())
+            throw error
+        }
     }
+
     @Deprecated("NativeActivity uses the platform activity result API")
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
         super.onActivityResult(request, result, data)
-        val uri = data?.data
         when (request) {
-            1 -> if (result == RESULT_OK && uri != null) stage(uri)
-            2 -> {
-                if (result != RESULT_OK || uri == null) { event("dest", ""); return }
-                contentResolver.takePersistableUriPermission(uri, data.flags and (Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION))
-                event("dest", uri.toString())
+            1 -> if (result == RESULT_OK && data != null) stage(selectionUris(data))
+            2, 4 -> {
+                val code = destinationCode ?: return
+                destinationCode = null
+                val uri = data?.data
+                val path = if (result == RESULT_OK && uri != null) runCatching {
+                    if (request == 4) checkBatchFolder(uri.toString())
+                    val flags = data.flags and (Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    contentResolver.takePersistableUriPermission(uri, flags)
+                    uri.toString()
+                }.getOrElse {
+                    event("error", it.localizedMessage ?: "Could not open the chosen destination")
+                    ""
+                } else ""
+                event("dest", JSONArray(listOf(code, path)).toString())
             }
             3 -> data?.getStringExtra("SCAN_RESULT")?.let { event("link", it) }
         }
     }
+
+    private fun localTree(value: String): Uri {
+        val tree = Uri.parse(value)
+        require(tree.authority == "com.android.externalstorage.documents" && DocumentsContract.isTreeUri(tree)) {
+            "Choose an on-device folder, such as a subfolder in Documents"
+        }
+        return tree
+    }
+
+    fun checkBatchFolder(value: String): String {
+        val tree = localTree(value)
+        val folder = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        val flags = contentResolver.query(folder, arrayOf(DocumentsContract.Document.COLUMN_FLAGS), null, null, null)?.use {
+            check(it.moveToFirst()) { "Folder is unavailable" }
+            it.getInt(0)
+        } ?: error("Could not inspect the folder")
+        check(flags and DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE != 0) { "Choose a writable folder" }
+        return ""
+    }
+
+    private fun batchDocuments(tree: Uri): Map<String, Uri> {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        return requireNotNull(contentResolver.query(children,
+            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+            null, null, null)).use { cursor ->
+            buildMap {
+                while (cursor.moveToNext()) {
+                    put(cursor.getString(0), DocumentsContract.buildDocumentUriUsingTree(tree, cursor.getString(1)))
+                }
+            }
+        }
+    }
+
+    fun batchNames(value: String) = JSONArray(batchDocuments(localTree(value)).keys.toList()).toString()
+
+    private fun digest(input: InputStream): ByteArray {
+        val hash = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            hash.update(buffer, 0, count)
+        }
+        return hash.digest()
+    }
+
+    private fun matchesSavedFile(file: File, document: Uri): Boolean {
+        if (!file.isFile) return false
+        val expected = file.inputStream().use(::digest)
+        return requireNotNull(contentResolver.openInputStream(document)).use(::digest).contentEquals(expected)
+    }
+
+    fun reconcileBatchFile(value: String): String {
+        val args = JSONArray(value)
+        val documents = batchDocuments(localTree(args.getString(0)))
+        val final = documents[args.getString(2)] ?: return ""
+        check(documents[".aerofile-${args.getString(3)}.part"] == null &&
+            matchesSavedFile(File(args.getString(1)), final)) {
+            "The destination file is in use or its save could not be confirmed"
+        }
+        return final.toString()
+    }
+
+    fun publishBatchFile(value: String): String {
+        val args = JSONArray(value)
+        val tree = localTree(args.getString(0))
+        val stage = File(args.getString(1))
+        val name = args.getString(2)
+        val temporaryName = ".aerofile-${args.getString(3)}.part"
+        val folder = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        val documents = batchDocuments(tree)
+        check(name !in documents) { "The destination filename is now in use" }
+        val temporary = documents[temporaryName] ?: requireNotNull(
+            DocumentsContract.createDocument(contentResolver, folder, "application/octet-stream", temporaryName)
+        ) { "Could not stage the document" }
+        val descriptor = requireNotNull(contentResolver.openFileDescriptor(temporary, "rwt"))
+        ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
+            stage.inputStream().use { it.copyTo(output, 64 * 1024) }
+            output.fd.sync()
+        }
+        check(matchesSavedFile(stage, temporary)) { "Could not verify the staged document" }
+        check(name !in batchDocuments(tree)) { "The destination filename is now in use" }
+        val final = requireNotNull(DocumentsContract.renameDocument(contentResolver, temporary, name)) {
+            "This folder could not publish the staged document"
+        }
+        check(batchDocuments(tree)[name] == final) { "Check the destination folder to confirm the saved file" }
+        return final.toString()
+    }
+
     fun saveVerified(args: String): String {
         val paths = JSONArray(args)
         val source = File(paths.getString(0))
@@ -241,6 +404,7 @@ class MainActivity : NativeActivity() {
         registration?.let { nsd.unregisterService(it) }
         resolved.values.toList().forEach { nsd.unregisterServiceInfoCallback(it) }
         if(watching) net.unregisterNetworkCallback(network)
+        sources.shutdown()
         super.onDestroy()
     }
 }

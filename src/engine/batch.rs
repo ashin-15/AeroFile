@@ -1,0 +1,1098 @@
+use super::*;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    time::{Instant, SystemTime},
+};
+
+pub(super) const ALPN: &[u8] = b"aerofile/offer/2";
+pub const MAX_FILES: usize = 256;
+const FRAME_LIMIT: usize = 256 * 1024;
+const RETENTION: i64 = 7 * 24 * 60 * 60;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Debug)]
+pub struct SelectedFile {
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Manifest {
+    id: String,
+    files: Vec<Offer>,
+}
+
+impl Manifest {
+    fn validate(&self) -> Result<u64> {
+        ensure!(
+            self.id.len() == 32 && self.id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "Invalid batch ID"
+        );
+        ensure!(
+            (2..=MAX_FILES).contains(&self.files.len()),
+            "Invalid batch file count"
+        );
+        self.files.iter().try_fold(0u64, |total, file| {
+            ensure!(
+                !file.name.is_empty()
+                    && file.name.len() <= 255
+                    && !file.name.contains(['/', '\\'])
+                    && !file.name.chars().any(char::is_control)
+                    && !matches!(file.name.as_str(), "." | ".."),
+                "Invalid filename"
+            );
+            total.checked_add(file.size).context("Batch size overflow")
+        })
+    }
+}
+
+// An item's index in the immutable manifest is its stable ID, including for identical files.
+#[derive(Serialize, Deserialize)]
+enum Response {
+    Accepted,
+    Declined,
+    Saved(usize),
+    Finished,
+    Interrupted { saved: usize },
+}
+
+pub(super) fn initialize(db: &Database) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS batch_outgoing (
+            id TEXT PRIMARY KEY, route TEXT NOT NULL, manifest TEXT NOT NULL,
+            verify INTEGER NOT NULL, touched INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS batch_incoming (
+            peer TEXT NOT NULL, id TEXT NOT NULL, manifest TEXT NOT NULL, folder TEXT NOT NULL,
+            PRIMARY KEY(peer, id)
+        );
+        CREATE TABLE IF NOT EXISTS batch_items (
+            peer TEXT NOT NULL, id TEXT NOT NULL, item INTEGER NOT NULL,
+            target TEXT NOT NULL, saved_path TEXT,
+            PRIMARY KEY(peer, id, item)
+        );",
+    )?;
+    Ok(())
+}
+
+impl View {
+    pub fn remove_file(&mut self, path: &Path) {
+        self.files.retain(|file| file.path != path);
+    }
+}
+
+impl Engine {
+    pub fn add_files(&self, paths: Vec<PathBuf>, missing_path: usize) {
+        let mut invalid = missing_path;
+        let mut overflow = 0;
+        let mut unavailable = Vec::new();
+        let mut files = Vec::new();
+        for path in paths {
+            match std::fs::canonicalize(&path).and_then(|canonical| {
+                let metadata = std::fs::metadata(&canonical)?;
+                ensure_regular_readable(&canonical, &metadata)?;
+                Ok((canonical, metadata))
+            }) {
+                Ok((canonical, metadata)) if metadata.is_file() => files.push(SelectedFile {
+                    path: canonical,
+                    size: metadata.len(),
+                }),
+                _ => {
+                    invalid += 1;
+                    if unavailable.len() < 3
+                        && let Some(name) = path.file_name()
+                    {
+                        unavailable.push(name.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        let mut view = self.view.lock().unwrap();
+        let mut seen: HashSet<_> = view.files.iter().map(|file| file.path.clone()).collect();
+        for file in files {
+            if seen.insert(file.path.clone()) {
+                if view.files.len() == MAX_FILES {
+                    overflow += 1;
+                } else {
+                    view.files.push(file);
+                }
+            }
+        }
+        let mut messages = Vec::new();
+        if invalid > 0 {
+            let names = if unavailable.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", unavailable.join(", "))
+            };
+            messages.push(format!(
+                "Skipped {invalid} folders or unreadable entries{names}."
+            ));
+        }
+        if overflow > 0 {
+            messages.push(format!(
+                "Skipped {overflow} entries. Select up to {MAX_FILES} files."
+            ));
+        }
+        view.selection_notice = messages.join(" ");
+    }
+
+    pub async fn send_selection(
+        self: &Arc<Self>,
+        addr: EndpointAddr,
+        paths: Vec<PathBuf>,
+        verify: bool,
+    ) -> Result<()> {
+        if let [path] = paths.as_slice() {
+            return self.send(addr, path.clone(), verify).await;
+        }
+        ensure!(
+            (2..=MAX_FILES).contains(&paths.len()),
+            "Select up to {MAX_FILES} files"
+        );
+        let _slot = self
+            .clone()
+            .try_slot()
+            .context("Another transfer is active")?;
+        #[cfg(target_os = "android")]
+        crate::platform::job()?;
+        tokio::select! {
+            result = self.prepare_batch(addr, paths, verify) => result,
+            _ = self.stop_job.notified() => bail!("Transfer stopped. Resume from Transfers if preparation finished."),
+        }
+    }
+
+    async fn prepare_batch(
+        &self,
+        addr: EndpointAddr,
+        paths: Vec<PathBuf>,
+        verify: bool,
+    ) -> Result<()> {
+        self.expire_batches()?;
+        let outgoing = self.root.join("outgoing");
+        tokio::fs::create_dir_all(&outgoing).await?;
+        let id = format!("{:032x}", rand::random::<u128>());
+        let scratch = tempfile::Builder::new()
+            .prefix(&id)
+            .rand_bytes(0)
+            .tempdir_in(&outgoing)?;
+        let store = FsStore::load(scratch.path()).await?;
+        let prepared = async {
+            let mut files = Vec::with_capacity(paths.len());
+            for (index, path) in paths.iter().enumerate() {
+                self.note(format!("Preparing file {} of {}", index + 1, paths.len()));
+                let metadata = tokio::fs::metadata(path).await?;
+                ensure!(metadata.is_file(), "Select regular files");
+                let name = path
+                    .file_name()
+                    .context("Missing filename")?
+                    .to_string_lossy()
+                    .into();
+                let hash =
+                    crate::platform::import_batch_file(&store, scratch.path(), index, path).await?;
+                let iroh_blobs::api::proto::BlobStatus::Complete { size } =
+                    store.blobs().status(hash).await?
+                else {
+                    bail!("Missing prepared file");
+                };
+                files.push(Offer { name, size, hash });
+            }
+            let manifest = Manifest { id, files };
+            manifest.validate()?;
+            ensure!(
+                serde_json::to_vec(&manifest)?.len() <= FRAME_LIMIT,
+                "Too much batch metadata"
+            );
+            Ok::<_, anyhow::Error>(manifest)
+        }
+        .await;
+        store.shutdown().await?;
+        let manifest = prepared?;
+
+        if let Err(error) = self.db.lock().unwrap().execute(
+            "INSERT INTO batch_outgoing VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                manifest.id,
+                invite(&addr),
+                serde_json::to_string(&manifest)?,
+                verify,
+                now()
+            ],
+        ) {
+            return Err(error.into());
+        }
+        let _staged = scratch.keep();
+        self.refresh_batches()?;
+        self.run_batch(addr, &manifest, verify).await
+    }
+
+    pub async fn resume_batch(self: &Arc<Self>, id: String) -> Result<()> {
+        let _slot = self
+            .clone()
+            .try_slot()
+            .context("Another transfer is active")?;
+        self.expire_batches()?;
+        let (route, manifest, verify): (String, String, bool) = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT route, manifest, verify FROM batch_outgoing WHERE id = ?",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .context("This batch is no longer available")?;
+        let manifest: Manifest = serde_json::from_str(&manifest)?;
+        let mut addr = resolve(&route).await?;
+        if let Some(peer) = self
+            .view
+            .lock()
+            .unwrap()
+            .nearby
+            .values()
+            .find(|peer| peer.addr.id == addr.id)
+        {
+            addr.addrs.extend(peer.addr.addrs.iter().cloned());
+        }
+        self.db.lock().unwrap().execute(
+            "UPDATE batch_outgoing SET touched = ? WHERE id = ?",
+            params![now(), id],
+        )?;
+        #[cfg(target_os = "android")]
+        crate::platform::job()?;
+        tokio::select! {
+            result = self.run_batch(addr, &manifest, verify) => result,
+            _ = self.stop_job.notified() => bail!("Transfer stopped. Resume from Transfers."),
+        }
+    }
+
+    pub fn discard_batch(self: &Arc<Self>, id: &str) -> Result<()> {
+        let _slot = self
+            .clone()
+            .try_slot()
+            .context("Another transfer is active")?;
+        self.remove_batch(id)
+    }
+
+    fn remove_batch(&self, id: &str) -> Result<()> {
+        self.db
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM batch_outgoing WHERE id = ?", [id])?;
+        let _ = std::fs::remove_dir_all(self.root.join("outgoing").join(id));
+        self.refresh_batches()
+    }
+
+    pub(super) fn expire_batches(&self) -> Result<()> {
+        let expired = {
+            let db = self.db.lock().unwrap();
+            let mut query = db.prepare("SELECT id FROM batch_outgoing WHERE touched < ?")?;
+            query
+                .query_map([now() - RETENTION], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for id in expired {
+            self.remove_batch(&id)?;
+        }
+        self.clean_batch_cache("incoming-batches")?;
+        self.clean_batch_cache("outgoing")?;
+        Ok(())
+    }
+
+    fn clean_batch_cache(&self, name: &str) -> Result<()> {
+        let dirs = match std::fs::read_dir(self.root.join(name)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in dirs.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let modified = entry
+                .path()
+                .join("last-attempt")
+                .metadata()
+                .and_then(|marker| marker.modified())
+                .or_else(|_| metadata.modified());
+            if metadata.is_dir()
+                && modified
+                    .ok()
+                    .and_then(|time| time.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() >= RETENTION as u64)
+            {
+                if name == "outgoing" {
+                    let known: bool = self.db.lock().unwrap().query_row(
+                        "SELECT EXISTS(SELECT 1 FROM batch_outgoing WHERE id = ?)",
+                        [entry.file_name().to_string_lossy().as_ref()],
+                        |row| row.get(0),
+                    )?;
+                    if known {
+                        continue;
+                    }
+                }
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh_batches(&self) -> Result<()> {
+        let rows = {
+            let db = self.db.lock().unwrap();
+            let mut query =
+                db.prepare("SELECT id, manifest FROM batch_outgoing ORDER BY touched DESC")?;
+            query
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let resumable = rows
+            .into_iter()
+            .map(|(id, manifest)| {
+                let manifest: Manifest = serde_json::from_str(&manifest)?;
+                Ok::<_, anyhow::Error>((
+                    id,
+                    format!(
+                        "{} files · {}",
+                        manifest.files.len(),
+                        manifest.files[0].name
+                    ),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.view.lock().unwrap().resumable = resumable;
+        Ok(())
+    }
+
+    async fn run_batch(&self, addr: EndpointAddr, manifest: &Manifest, verify: bool) -> Result<()> {
+        self.note("Connecting to recipient");
+        let conn = timeout(Duration::from_secs(20), self.ep.connect(addr.clone(), ALPN))
+            .await
+            .context("Recipient unreachable. Check receiving mode and try again.")?
+            .context("Batch connection failed. Check receiving mode and use a batch-capable AeroFile on both devices.")?;
+        let result = self.serve_batch(&conn, addr, manifest, verify).await;
+        conn.close(0u32.into(), b"finished");
+        let remove = result?;
+        if remove {
+            self.remove_batch(&manifest.id)?;
+        }
+        Ok(())
+    }
+
+    async fn serve_batch(
+        &self,
+        conn: &Connection,
+        addr: EndpointAddr,
+        manifest: &Manifest,
+        verify: bool,
+    ) -> Result<bool> {
+        let total = manifest.validate()?;
+        let (mut offer, mut reply) = conn.open_bi().await?;
+        offer.write_all(&serde_json::to_vec(manifest)?).await?;
+        offer.finish()?;
+        {
+            let mut view = self.view.lock().unwrap();
+            view.code = code(conn)?;
+            view.trust_target = Some(addr);
+        }
+        if verify && !self.trusted(conn.remote_id()) {
+            let (confirm, decision) = oneshot::channel();
+            self.view.lock().unwrap().verify_sender = Some(confirm);
+            ensure!(
+                tokio::select! {
+                    answer = timeout(Duration::from_secs(180), decision) => answer??,
+                    _ = conn.closed() => false,
+                },
+                "Pairing was cancelled"
+            );
+        }
+        self.note("Waiting for recipient to accept");
+        match timeout(Duration::from_secs(190), read_response(&mut reply)).await?? {
+            Response::Declined => {
+                self.note("Recipient declined the batch");
+                return Ok(true);
+            }
+            Response::Accepted => {}
+            Response::Interrupted { saved } if saved <= manifest.files.len() => {
+                bail!(
+                    "Recipient saved {saved}/{} files. Ask them to choose a folder and resume.",
+                    manifest.files.len()
+                );
+            }
+            _ => bail!("Unexpected batch response"),
+        }
+        let store = FsStore::load(self.root.join("outgoing").join(&manifest.id)).await?;
+        let result = async {
+            let mut allowed = false;
+            let mut saved = HashSet::new();
+            let mut saved_bytes = 0;
+            let mut transferred = 0u64;
+            let by_hash: HashMap<_, _> = manifest.files.iter().map(|file| (file.hash, file)).collect();
+            let mut tick = Instant::now();
+            loop {
+                // Keep the read alive while serving a blob stream. A cancelled frame read could
+                // consume only part of a frame and leave the next read out of sync.
+                let mut response = std::pin::pin!(read_response(&mut reply));
+                let frame = loop {
+                    tokio::select! {
+                        frame = &mut response => break frame?,
+                        pair = provider::StreamPair::accept(conn, EventSender::DEFAULT) => {
+                            let mut pair = pair?;
+                            let BlobRequest::Get(req) = timeout(Duration::from_secs(10), pair.read_request()).await?? else {
+                                bail!("Unexpected batch content request");
+                            };
+                            let file = by_hash.get(&req.hash).context("Content is outside this batch")?;
+                            let bytes = requested_bytes(&req, file)?;
+                            tokio::select! {
+                                result = self.network_gate(&mut allowed) => result?,
+                                _ = conn.closed() => bail!("Recipient disconnected. Resume from Transfers."),
+                            }
+                            if transferred == 0 {
+                                self.note(format!("Sending {} · {}/{} saved", file.name, saved.len(), manifest.files.len()));
+                            }
+                            provider::handle_get(pair, (*store).clone(), req).await?;
+                            transferred = transferred.saturating_add(bytes).min(file.size);
+                            if tick.elapsed() >= PROGRESS_INTERVAL {
+                                self.view.lock().unwrap().progress = Some(((saved_bytes + transferred).min(total), total));
+                                tick = Instant::now();
+                            }
+                        }
+                    }
+                };
+                match frame {
+                    Response::Saved(index) if index < manifest.files.len() && saved.insert(index) => {
+                        saved_bytes += manifest.files[index].size;
+                        transferred = 0;
+                        self.view.lock().unwrap().progress = Some((saved_bytes, total));
+                        self.note(format!("{}/{} files saved", saved.len(), manifest.files.len()));
+                    }
+                    Response::Finished if saved.len() == manifest.files.len() => {
+                        self.note(format!("Recipient saved and verified all {} files", saved.len()));
+                        break Ok(true);
+                    }
+                    Response::Interrupted { saved } if saved <= manifest.files.len() => {
+                        bail!("Recipient saved {saved}/{} files. Check the recipient and resume from Transfers.", manifest.files.len());
+                    }
+                    _ => bail!("Unexpected batch status"),
+                }
+            }
+        }.await;
+        store.shutdown().await?;
+        result
+    }
+
+    pub(super) async fn receive_batch(&self, conn: Connection) -> Result<()> {
+        let (mut reply, mut stream) = timeout(Duration::from_secs(10), conn.accept_bi()).await??;
+        let wire = timeout(Duration::from_secs(10), stream.read_to_end(FRAME_LIMIT)).await??;
+        let manifest: Manifest = serde_json::from_slice(&wire)?;
+        let total = manifest.validate()?;
+        let peer = conn.remote_id();
+        let peer_text = peer.to_string();
+        let existing: Option<(String, String)> = {
+            use rusqlite::OptionalExtension;
+            self.db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT manifest, folder FROM batch_incoming WHERE peer = ? AND id = ?",
+                    params![peer_text, manifest.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+        };
+        let folder = if let Some((original, folder)) = existing {
+            ensure!(
+                serde_json::from_str::<Manifest>(&original)? == manifest,
+                "Batch changed after approval"
+            );
+            let folder = PathBuf::from(folder);
+            let (pending, saved): (u16, u16) = self.db.lock().unwrap().query_row(
+                "SELECT count(*) - count(saved_path), count(saved_path)
+                 FROM batch_items WHERE peer = ? AND id = ?",
+                params![peer_text, manifest.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if usize::from(saved) == manifest.files.len()
+                || check_folder(folder.clone()).await.is_ok()
+            {
+                folder
+            } else {
+                ensure!(
+                    pending == 0,
+                    "Reopen the original folder to check the interrupted save"
+                );
+                let Some(new_folder) = self
+                    .choose_batch_folder(
+                        &conn,
+                        &manifest,
+                        total,
+                        "Choose a new folder for pending files",
+                    )
+                    .await?
+                else {
+                    write_response(
+                        &mut reply,
+                        &Response::Interrupted {
+                            saved: usize::from(saved),
+                        },
+                    )
+                    .await?;
+                    reply.finish()?;
+                    let _ = timeout(Duration::from_secs(5), conn.closed()).await;
+                    return Ok(());
+                };
+                self.db.lock().unwrap().execute(
+                    "UPDATE batch_incoming SET folder = ? WHERE peer = ? AND id = ?",
+                    params![
+                        new_folder
+                            .to_str()
+                            .context("Unsupported destination path")?,
+                        peer_text,
+                        manifest.id
+                    ],
+                )?;
+                new_folder
+            }
+        } else {
+            let label = format!("{} files", manifest.files.len());
+            let Some(folder) = self
+                .choose_batch_folder(&conn, &manifest, total, &label)
+                .await?
+            else {
+                write_response(&mut reply, &Response::Declined).await?;
+                reply.finish()?;
+                let _ = timeout(Duration::from_secs(5), conn.closed()).await;
+                return Ok(());
+            };
+            self.db.lock().unwrap().execute(
+                "INSERT INTO batch_incoming VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    peer_text,
+                    manifest.id,
+                    serde_json::to_string(&manifest)?,
+                    folder.to_str().context("Unsupported destination path")?
+                ],
+            )?;
+            folder
+        };
+        #[cfg(target_os = "android")]
+        crate::platform::job()?;
+        write_response(&mut reply, &Response::Accepted).await?;
+        let cache = self
+            .root
+            .join("incoming-batches")
+            .join(format!("{peer_text}-{}", manifest.id));
+        let incoming = FsStore::load(&cache).await?;
+        tokio::fs::write(cache.join("last-attempt"), now().to_string()).await?;
+        let mut progress = ReceiveProgress { total, saved: 0 };
+        let result = self
+            .download_batch(
+                &conn,
+                &mut reply,
+                &manifest,
+                &folder,
+                &incoming,
+                &mut progress,
+            )
+            .await;
+        let saved = progress.saved;
+        let shutdown = incoming.shutdown().await;
+        if let Err(error) = result {
+            let _ = write_response(&mut reply, &Response::Interrupted { saved }).await;
+            let _ = reply.finish();
+            let _ = timeout(Duration::from_secs(5), conn.closed()).await;
+            bail!("Saved {saved}/{} files. {error:#}", manifest.files.len());
+        }
+        shutdown?;
+        let _ = tokio::fs::remove_dir_all(cache).await;
+        write_response(&mut reply, &Response::Finished).await?;
+        reply.finish()?;
+        self.note(format!(
+            "Received and verified all {} files",
+            manifest.files.len()
+        ));
+        let _ = timeout(Duration::from_secs(5), conn.closed()).await;
+        Ok(())
+    }
+
+    async fn choose_batch_folder(
+        &self,
+        conn: &Connection,
+        manifest: &Manifest,
+        total: u64,
+        label: &str,
+    ) -> Result<Option<PathBuf>> {
+        let (answer, decision) = oneshot::channel();
+        self.view.lock().unwrap().request = Some(Request {
+            offer: Offer {
+                name: label.into(),
+                size: total,
+                hash: manifest.files[0].hash,
+            },
+            files: manifest.files.clone(),
+            peer: conn.remote_id(),
+            code: code(conn)?,
+            answer,
+        });
+        let chosen = tokio::select! {
+            decision = timeout(Duration::from_secs(180), decision) => decision??,
+            _ = conn.closed() => bail!("Sender disconnected"),
+        };
+        if let Some(folder) = &chosen {
+            check_folder(folder.clone()).await?;
+        }
+        Ok(chosen)
+    }
+
+    async fn download_batch(
+        &self,
+        conn: &Connection,
+        reply: &mut iroh::endpoint::SendStream,
+        manifest: &Manifest,
+        folder: &Path,
+        incoming: &FsStore,
+        progress: &mut ReceiveProgress,
+    ) -> Result<()> {
+        use rusqlite::OptionalExtension;
+        let peer = conn.remote_id().to_string();
+        let mut stop = std::pin::pin!(self.stop_job.notified());
+        stop.as_mut().enable();
+        let mut completed_bytes = 0;
+        let mut allowed = false;
+        let mut tick = Instant::now();
+        for (index, file) in manifest.files.iter().enumerate() {
+            tokio::select! {
+                biased;
+                _ = &mut stop => bail!("Transfer stopped. Ask the sender to resume."),
+                _ = std::future::ready(()) => {}
+            }
+            let record: Option<(String, Option<String>)> = self.db.lock().unwrap().query_row(
+                "SELECT target, saved_path FROM batch_items WHERE peer = ? AND id = ? AND item = ?",
+                params![peer, manifest.id, index as u16],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            if !matches!(record, Some((_, Some(_)))) {
+                self.note(format!(
+                    "Receiving {} · {}/{} saved",
+                    file.name,
+                    progress.saved,
+                    manifest.files.len()
+                ));
+                let key = format!("{}-{}-{index}", &peer[..12], manifest.id);
+                let stage = crate::platform::batch_stage(folder, &self.root, &key)?;
+                let pending = record.map(|(target, _)| target);
+                let reconciled = if let Some(target) = &pending {
+                    let folder = folder.to_owned();
+                    let stage = stage.clone();
+                    let target = target.clone();
+                    let key = key.clone();
+                    let hash = file.hash;
+                    tokio::task::spawn_blocking(move || {
+                        let path =
+                            crate::platform::batch_reconcile(&folder, &stage, &target, &key)?;
+                        if path.is_some() {
+                            let mut input = std::fs::File::open(&stage)?;
+                            let mut hasher = bao_tree::blake3::Hasher::new();
+                            std::io::copy(&mut input, &mut hasher)?;
+                            ensure!(
+                                Hash::from(hasher.finalize()) == hash,
+                                "The published file changed during recovery"
+                            );
+                        }
+                        Ok::<_, anyhow::Error>(path.map(|path| (target, path)))
+                    })
+                    .await??
+                } else {
+                    None
+                };
+                let (target, path) = if let Some(saved) = reconciled {
+                    saved
+                } else {
+                    let scratch =
+                        tempfile::tempdir_in(stage.parent().context("Missing staging folder")?)?;
+                    let verified = scratch.path().join("verified");
+                    for offset in (0..file.size.max(1)).step_by(WINDOW as usize) {
+                        tokio::select! {
+                            result = self.network_gate(&mut allowed) => result?,
+                            _ = conn.closed() => bail!("Sender disconnected"),
+                            _ = &mut stop => bail!("Transfer stopped. Ask the sender to resume."),
+                        }
+                        let end = offset.saturating_add(WINDOW).min(file.size);
+                        let request = if file.size == 0 {
+                            GetRequest::blob(file.hash)
+                        } else {
+                            GetRequest::blob_ranges(
+                                file.hash,
+                                ChunkRanges::from(
+                                    ChunkNum(offset / 1024)..ChunkNum(end.div_ceil(1024)),
+                                ),
+                            )
+                        };
+                        let local = incoming.remote().local_for_request(request).await?;
+                        if !local.is_complete() {
+                            tokio::select! {
+                                result = incoming.remote().execute_get(conn.clone(), local.missing()) => { result?; }
+                                _ = &mut stop => bail!("Transfer stopped. Ask the sender to resume."),
+                            }
+                        }
+                        if tick.elapsed() >= PROGRESS_INTERVAL {
+                            self.view.lock().unwrap().progress =
+                                Some((completed_bytes + end, progress.total));
+                            tick = Instant::now();
+                        }
+                    }
+                    incoming.export(file.hash, &verified).await?;
+                    ensure!(
+                        verified.metadata()?.len() == file.size,
+                        "Offered file size differs from verified size"
+                    );
+                    let target = if let Some(target) = pending {
+                        target
+                    } else {
+                        let folder = folder.to_owned();
+                        let name = file.name.clone();
+                        let target = tokio::task::spawn_blocking(move || {
+                            crate::platform::batch_target(&folder, &name)
+                        })
+                        .await??;
+                        self.db.lock().unwrap().execute(
+                            "INSERT INTO batch_items VALUES (?1, ?2, ?3, ?4, NULL)",
+                            params![peer, manifest.id, index as u16, target],
+                        )?;
+                        target
+                    };
+                    tokio::fs::rename(&verified, &stage).await?;
+                    let folder = folder.to_owned();
+                    let staged = stage.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::platform::batch_publish(&folder, &staged, &target, &key)
+                            .map(|path| (target, path))
+                    })
+                    .await??
+                };
+                {
+                    let mut db = self.db.lock().unwrap();
+                    let transaction = db.transaction()?;
+                    let saved_path = path.to_str().context("Unsupported saved path")?;
+                    transaction.execute(
+                        "UPDATE batch_items SET saved_path = ? WHERE peer = ? AND id = ? AND item = ?",
+                        params![saved_path, peer, manifest.id, index as u16],
+                    )?;
+                    transaction.execute(
+                        "INSERT INTO receipts(peer,name,hash,path) VALUES(?,?,?,?)",
+                        params![peer, target, file.hash.to_string(), saved_path],
+                    )?;
+                    transaction.commit()?;
+                }
+                crate::platform::batch_clear_stage(&stage);
+                self.view.lock().unwrap().completed = Some(path);
+            }
+            progress.saved += 1;
+            completed_bytes += file.size;
+            self.view.lock().unwrap().progress = Some((completed_bytes, progress.total));
+            write_response(reply, &Response::Saved(index)).await?;
+        }
+        Ok(())
+    }
+}
+
+struct ReceiveProgress {
+    total: u64,
+    saved: usize,
+}
+
+fn ensure_regular_readable(path: &Path, metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("Not a regular file"));
+    }
+    std::fs::File::open(path)?;
+    Ok(())
+}
+
+async fn check_folder(folder: PathBuf) -> Result<()> {
+    tokio::task::spawn_blocking(move || crate::platform::check_batch_folder(&folder)).await?
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+async fn write_response(
+    stream: &mut iroh::endpoint::SendStream,
+    response: &Response,
+) -> Result<()> {
+    let data = serde_json::to_vec(response)?;
+    stream.write_u16(data.len().try_into()?).await?;
+    stream.write_all(&data).await?;
+    Ok(())
+}
+
+async fn read_response(stream: &mut iroh::endpoint::RecvStream) -> Result<Response> {
+    let len = stream.read_u16().await? as usize;
+    ensure!((1..=128).contains(&len), "Invalid batch response size");
+    let mut bytes = [0u8; 128];
+    stream.read_exact(&mut bytes[..len]).await?;
+    Ok(serde_json::from_slice(&bytes[..len])?)
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+
+    async fn endpoint(root: PathBuf) -> Result<Arc<Engine>> {
+        Engine::start_configured(root, Default::default(), RelayMode::Disabled, Some(0)).await
+    }
+
+    async fn pending_request(receiver: &Engine) -> Result<Request> {
+        Ok(timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(request) = receiver.view.lock().unwrap().request.take() {
+                    return request;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?)
+    }
+
+    #[test]
+    fn manifest_rejects_unsafe_names_count_and_size_overflow() {
+        let offer = Offer {
+            name: "file".into(),
+            size: 8,
+            hash: Hash::new(b"contents"),
+        };
+        let mut manifest = Manifest {
+            id: "a".repeat(32),
+            files: vec![offer.clone(); 2],
+        };
+        assert_eq!(manifest.validate().unwrap(), 16);
+        for name in ["", ".", "..", "nested/file", "nested\\file", "line\nbreak"] {
+            manifest.files[0].name = name.into();
+            assert!(manifest.validate().is_err());
+        }
+        manifest.files[0] = offer.clone();
+        manifest.files[0].size = u64::MAX;
+        assert!(manifest.validate().is_err());
+        manifest.files = vec![offer; MAX_FILES + 1];
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn selection_merges_paths_and_keeps_same_name_from_other_folders() -> Result<()> {
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(async {
+            let root = tempfile::tempdir()?;
+            let node = endpoint(root.path().join("state")).await?;
+            let first = root.path().join("first");
+            let second = root.path().join("second");
+            std::fs::create_dir(&first)?;
+            std::fs::create_dir(&second)?;
+            let a = first.join("example");
+            let b = second.join("example");
+            std::fs::write(&a, b"a")?;
+            std::fs::write(&b, b"bb")?;
+            node.add_files(vec![a.clone(), a.clone(), first], 1);
+            {
+                let view = node.view.lock().unwrap();
+                assert_eq!(view.files.len(), 1);
+                assert!(view.selection_notice.contains("Skipped 2"));
+            }
+            node.add_files(vec![a, b], 0);
+            assert_eq!(node.view.lock().unwrap().files.len(), 2);
+            node.ep.close().await;
+            Ok(())
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_uses_one_approval_and_keeps_conflicting_names() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let sender = endpoint(root.path().join("sender")).await?;
+        let receiver = endpoint(root.path().join("receiver")).await?;
+        receiver.receiving.store(true, Ordering::Release);
+        let addr = resolve(&format!("127.0.0.1:{}", receiver.port)).await?;
+        let destination = root.path().join("dest");
+        let source = root.path().join("source");
+        std::fs::create_dir(&destination)?;
+        std::fs::create_dir(&source)?;
+        let occupied = destination.join("shared.txt");
+        std::fs::write(&occupied, b"existing")?;
+        let large = vec![42; WINDOW as usize + 13];
+        let first = source.join("shared.txt");
+        let second = root.path().join("shared.txt");
+        std::fs::write(&first, &large)?;
+        std::fs::write(&second, [])?;
+        let send = tokio::spawn({
+            let sender = sender.clone();
+            async move {
+                sender
+                    .send_selection(addr, vec![first, second], false)
+                    .await
+            }
+        });
+        let request = pending_request(&receiver).await?;
+        assert_eq!(request.files.len(), 2);
+        assert_eq!(request.offer.size, large.len() as u64);
+        assert!(!destination.join("shared (1).txt").exists());
+        request.answer.send(Some(destination.clone())).unwrap();
+        timeout(Duration::from_secs(30), send).await???;
+        assert_eq!(std::fs::read(occupied)?, b"existing");
+        assert_eq!(std::fs::read(destination.join("shared (1).txt"))?, large);
+        assert_eq!(std::fs::read(destination.join("shared (2).txt"))?, b"");
+        assert!(sender.view.lock().unwrap().resumable.is_empty());
+        tokio::join!(sender.ep.close(), receiver.ep.close());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "runs a 256-file and 2 GiB local benchmark in a temporary directory"]
+    async fn compares_batch_and_legacy_throughput() -> Result<()> {
+        let sources = tempfile::tempdir()?;
+        let mut small_files = Vec::with_capacity(MAX_FILES);
+        for index in 0..MAX_FILES {
+            let path = sources.path().join(format!("small-{index}.bin"));
+            std::fs::write(&path, vec![index as u8; 4096])?;
+            small_files.push(path);
+        }
+        let large = sources.path().join("large.bin");
+        std::fs::File::create(&large)?.set_len(2 * 1024 * 1024 * 1024 + 1)?;
+        let mixed = vec![large, small_files[0].clone(), small_files[1].clone()];
+        for (name, files) in [
+            ("256 small files", small_files),
+            ("mixed 2 GiB batch", mixed),
+        ] {
+            let legacy = measure_delivery(&files, false).await?;
+            let batch = measure_delivery(&files, true).await?;
+            println!(
+                "{name}: legacy {legacy:.3?}, batch {batch:.3?}, {:.2}x legacy throughput",
+                legacy.as_secs_f64() / batch.as_secs_f64()
+            );
+        }
+        Ok(())
+    }
+
+    async fn measure_delivery(files: &[PathBuf], batch: bool) -> Result<Duration> {
+        let root = tempfile::tempdir()?;
+        let sender = endpoint(root.path().join("sender")).await?;
+        let receiver = endpoint(root.path().join("receiver")).await?;
+        let destination = root.path().join("dest");
+        std::fs::create_dir(&destination)?;
+        receiver.receiving.store(true, Ordering::Release);
+        let address = resolve(&format!("127.0.0.1:{}", receiver.port)).await?;
+        let start = Instant::now();
+        let selections: Vec<_> = if batch {
+            vec![files.to_vec()]
+        } else {
+            files.iter().cloned().map(|file| vec![file]).collect()
+        };
+        for paths in selections {
+            let target = if batch {
+                destination.clone()
+            } else {
+                destination.join(paths[0].file_name().unwrap())
+            };
+            let send = tokio::spawn({
+                let sender = sender.clone();
+                let address = address.clone();
+                async move { sender.send_selection(address, paths, false).await }
+            });
+            let request = pending_request(&receiver).await?;
+            request.answer.send(Some(target)).unwrap();
+            timeout(Duration::from_secs(180), send).await???;
+            timeout(Duration::from_secs(5), async {
+                while receiver.slot.available_permits() == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await?;
+        }
+        let elapsed = start.elapsed();
+        for source in files {
+            let target = destination.join(source.file_name().unwrap());
+            assert_eq!(source.metadata()?.len(), target.metadata()?.len());
+        }
+        tokio::join!(sender.ep.close(), receiver.ep.close());
+        sender.incoming.shutdown().await?;
+        receiver.incoming.shutdown().await?;
+        Ok(elapsed)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_replays_publication_after_both_apps_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let sender_root = root.path().join("sender");
+        let receiver_root = root.path().join("receiver");
+        let sender = endpoint(sender_root.clone()).await?;
+        let receiver = endpoint(receiver_root.clone()).await?;
+        let destination = root.path().join("dest");
+        std::fs::create_dir(&destination)?;
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::write(&first, b"first file")?;
+        std::fs::write(&second, b"second file")?;
+        let addr = EndpointAddr::new(receiver.ep.id())
+            .with_ip_addr(format!("127.0.0.1:{}", receiver.port).parse()?);
+        // Receiving is disabled. Preparation should still survive a failed connection.
+        assert!(
+            sender
+                .send_selection(addr, vec![first, second], false)
+                .await
+                .is_err()
+        );
+        let (id, raw_manifest): (String, String) = sender.db.lock().unwrap().query_row(
+            "SELECT id, manifest FROM batch_outgoing",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let peer = sender.ep.id().to_string();
+        let receiver_id = receiver.ep.id();
+        receiver.db.lock().unwrap().execute(
+            "INSERT INTO batch_incoming VALUES (?1, ?2, ?3, ?4)",
+            params![peer, id, raw_manifest, destination.to_str()],
+        )?;
+        receiver.db.lock().unwrap().execute(
+            "INSERT INTO batch_items VALUES (?1, ?2, 0, 'first', NULL)",
+            params![peer, id],
+        )?;
+        let key = format!("{}-{id}-0", &peer[..12]);
+        let stage = crate::platform::batch_stage(&destination, &receiver_root, &key)?;
+        std::fs::write(&stage, b"first file")?;
+        let first_target = crate::platform::batch_publish(&destination, &stage, "first", &key)?;
+        let original = std::fs::metadata(&first_target)?;
+        // The file exists, but the receipt transaction did not run before the crash.
+        tokio::join!(sender.ep.close(), receiver.ep.close());
+        sender.incoming.shutdown().await?;
+        receiver.incoming.shutdown().await?;
+        drop(sender);
+        drop(receiver);
+
+        let sender = endpoint(sender_root).await?;
+        let receiver = endpoint(receiver_root).await?;
+        assert_eq!(receiver.ep.id(), receiver_id);
+        receiver.receiving.store(true, Ordering::Release);
+        let address = format!("127.0.0.1:{}", receiver.port).parse()?;
+        sender.view.lock().unwrap().nearby.insert(
+            "receiver".into(),
+            Peer {
+                name: "receiver".into(),
+                addr: EndpointAddr::new(receiver_id).with_ip_addr(address),
+            },
+        );
+        timeout(Duration::from_secs(20), sender.resume_batch(id)).await??;
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(original.ino(), std::fs::metadata(first_target)?.ino());
+        assert_eq!(std::fs::read(destination.join("second"))?, b"second file");
+        assert_eq!(std::fs::read_dir(destination)?.count(), 2);
+        assert!(receiver.view.lock().unwrap().request.is_none());
+        assert!(sender.view.lock().unwrap().resumable.is_empty());
+        tokio::join!(sender.ep.close(), receiver.ep.close());
+        Ok(())
+    }
+}

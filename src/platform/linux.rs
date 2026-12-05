@@ -45,11 +45,11 @@ pub fn publish(source: &Path, target: &Path) -> Result<()> {
     std::fs::hard_link(source, target).context("Choose an unused filename in a writable folder")?;
     Ok(())
 }
-pub fn pick_file(n: &Engine) -> JoinHandle<()> {
-    let view = n.view.clone();
+pub fn pick_file(n: &Arc<Engine>) -> JoinHandle<()> {
+    let node = n.clone();
     thread::spawn(move || {
-        if let Some(path) = rfd::FileDialog::new().pick_file() {
-            view.lock().unwrap().selected_file = Some(path);
+        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+            node.add_files(paths, 0);
         }
     })
 }
@@ -63,7 +63,12 @@ pub fn destination(name: &str, code: &str, n: &Engine) -> Option<JoinHandle<()>>
         .take_if(|request| request.code == code)?;
     let name = name.to_owned();
     Some(thread::spawn(move || {
-        let path = rfd::FileDialog::new().set_file_name(name).save_file();
+        let picker = rfd::FileDialog::new();
+        let path = if request.files.is_empty() {
+            picker.set_file_name(name).save_file()
+        } else {
+            picker.pick_folder()
+        };
         let _ = request.answer.send(path);
     }))
 }
@@ -156,4 +161,87 @@ impl Discovery {
         }
         Ok(())
     }
+}
+
+pub fn check_batch_folder(folder: &Path) -> Result<()> {
+    tempfile::tempfile_in(folder).context("Choose a writable folder")?;
+    Ok(())
+}
+
+pub fn batch_stage(folder: &Path, _: &Path, key: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    // The private staging directory is on the destination filesystem for no-replace publication.
+    let dir = folder.join(format!(".aerofile-{key}.part"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = std::fs::symlink_metadata(&dir)?;
+            anyhow::ensure!(
+                metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
+                "The batch staging path is in use"
+            );
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(dir.join("verified"))
+}
+
+pub fn batch_clear_stage(stage: &Path) {
+    let _ = std::fs::remove_file(stage);
+    if let Some(parent) = stage.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+pub fn batch_target(folder: &Path, name: &str) -> Result<String> {
+    super::available_name(name, |candidate| {
+        match std::fs::symlink_metadata(folder.join(candidate)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    })
+}
+
+pub fn batch_reconcile(
+    folder: &Path,
+    stage: &Path,
+    name: &str,
+    _: &str,
+) -> Result<Option<PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+    let target = folder.join(name);
+    match std::fs::symlink_metadata(&target) {
+        Ok(final_meta) => {
+            let staged_meta = std::fs::symlink_metadata(stage)
+                .context("A destination file exists and its save could not be confirmed")?;
+            anyhow::ensure!(
+                staged_meta.is_file()
+                    && staged_meta.dev() == final_meta.dev()
+                    && staged_meta.ino() == final_meta.ino(),
+                "The destination filename is now in use"
+            );
+            Ok(Some(target))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn batch_publish(folder: &Path, stage: &Path, name: &str, _: &str) -> Result<PathBuf> {
+    let target = folder.join(name);
+    std::fs::File::open(stage)?.sync_all()?;
+    publish(stage, &target)?;
+    std::fs::File::open(folder)?.sync_all()?;
+    Ok(target)
+}
+
+pub async fn import_batch_file(
+    store: &iroh_blobs::store::fs::FsStore,
+    _: &Path,
+    _: usize,
+    path: &Path,
+) -> Result<iroh_blobs::Hash> {
+    Ok(store.add_path(path).await?.hash)
 }

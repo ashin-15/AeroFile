@@ -1,14 +1,14 @@
 use crate::{
     AppCore,
     appearance::{paint_logo, size_label},
-    engine::{Peer, invite, resolve},
+    engine::{Offer, Peer, SelectedFile, invite, resolve},
     platform,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::{
     f32::consts::TAU,
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
@@ -65,6 +65,7 @@ struct Connection {
 
 struct Incoming {
     name: String,
+    files: Vec<Offer>,
     size: u64,
     peer: iroh::EndpointId,
     code: String,
@@ -72,6 +73,7 @@ struct Incoming {
 
 struct Transfer {
     status: String,
+    resumable: Vec<(String, String)>,
     progress: Option<(u64, u64)>,
     code: String,
     completed: Option<PathBuf>,
@@ -85,7 +87,6 @@ pub struct App {
     target: String,
     invitation_qr: Option<(String, qrcode::QrCode)>,
     device_name: Option<String>,
-    staged_file: Option<(PathBuf, Option<u64>)>,
     completed_file: Option<(PathBuf, Option<String>)>,
     message: Option<(String, Instant)>,
     tab: Tab,
@@ -162,7 +163,6 @@ impl App {
             target: String::new(),
             invitation_qr: None,
             device_name: platform::device_name(),
-            staged_file: None,
             completed_file: None,
             message: None,
             tab: Tab::Send,
@@ -184,11 +184,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let node = self.core.node.clone();
         ctx.request_repaint_after(IDLE_POLL);
-        if let Some(file) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
-        {
-            node.view.lock().unwrap().selected_file = Some(file);
-        }
-        let (peers, file, ad, request, selecting_destination, transfer) = {
+        let (peers, files, ad, request, selecting_destination, transfer) = {
             let mut v = node.view.lock().unwrap();
             if let Some(link) = v.pasted.take() {
                 self.draft = link;
@@ -201,10 +197,11 @@ impl eframe::App for App {
             }
             (
                 v.nearby.values().cloned().collect::<Vec<_>>(),
-                v.selected_file.clone(),
+                v.files.clone(),
                 v.advertisement.clone(),
                 v.request.as_ref().map(|r| Incoming {
                     name: r.offer.name.clone(),
+                    files: r.files.clone(),
                     size: r.offer.size,
                     peer: r.peer,
                     code: r.code.clone(),
@@ -212,6 +209,7 @@ impl eframe::App for App {
                 v.selecting_destination,
                 Transfer {
                     status: v.notice.clone(),
+                    resumable: v.resumable.clone(),
                     progress: v.progress,
                     code: v.code.clone(),
                     completed: v.completed.clone(),
@@ -221,12 +219,6 @@ impl eframe::App for App {
                 },
             )
         };
-        if self.staged_file.as_ref().map(|(path, _)| path) != file.as_ref() {
-            self.staged_file = file.as_ref().map(|path| {
-                let size = path.metadata().ok().map(|metadata| metadata.len());
-                (path.clone(), size)
-            });
-        }
         if self.completed_file.as_ref().map(|(path, _)| path) != transfer.completed.as_ref() {
             self.completed_file = transfer
                 .completed
@@ -284,7 +276,7 @@ impl eframe::App for App {
                 });
                 ui.add_space(bottom);
             });
-        if self.tab == Tab::Send && file.is_some() {
+        if self.tab == Tab::Send && !files.is_empty() {
             egui::TopBottomPanel::bottom("android_send")
                 .frame(
                     egui::Frame::new()
@@ -293,16 +285,21 @@ impl eframe::App for App {
                 )
                 .show(ctx, |ui| {
                     let label = self.recipient.as_ref().map_or_else(
-                        || "Send file".to_owned(),
+                        || {
+                            if files.len() == 1 {
+                                "Send file"
+                            } else {
+                                "Send files"
+                            }
+                            .to_owned()
+                        },
                         |recipient| format!("Send to {recipient}"),
                     );
                     let enabled = node.slot.available_permits() > 0
                         && (self.resolved.is_some() || !self.target.is_empty());
-                    let send = primary_button(ui, label, enabled && file.is_some());
-                    if let Some(path) = file.as_ref()
-                        && send.clicked()
-                    {
-                        let path = path.clone();
+                    let send = primary_button(ui, label, enabled);
+                    if send.clicked() {
+                        let paths = files.iter().map(|file| file.path.clone()).collect();
                         let target = self.target.clone();
                         let resolved = self.resolved.as_ref().map(|connection| {
                             (connection.address.clone(), connection.compare_code)
@@ -314,7 +311,7 @@ impl eframe::App for App {
                                     Some(connection) => connection,
                                     None => (resolve(&target).await?, false),
                                 };
-                                node.send(addr, path, compare_code).await
+                                node.send_selection(addr, paths, compare_code).await
                             }
                             .await;
                             if let Err(error) = result {
@@ -361,7 +358,7 @@ impl eframe::App for App {
                         });
                         match self.tab {
                             Tab::Send => {
-                                self.send_page(ui, file.as_deref(), peers);
+                                self.send_page(ui, &files, peers);
                             }
                             Tab::Connect => self.connect_page(ui),
                             Tab::Receive => {
@@ -383,29 +380,44 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn send_page(&mut self, ui: &mut egui::Ui, file: Option<&Path>, peers: Vec<Peer>) {
+    fn send_page(&mut self, ui: &mut egui::Ui, files: &[SelectedFile], peers: Vec<Peer>) {
         let node = self.core.node.clone();
-        if let Some(path) = file {
+        if !files.is_empty() {
             card(ui, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_sized([92., 48.], egui::Button::new("Change"))
-                        .clicked()
-                    {
-                        platform::pick_file(&node);
-                    }
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let total = files
+                    .iter()
+                    .fold(0u64, |total, file| total.saturating_add(file.size));
+                secondary(
+                    ui,
+                    format!("{} selected · {}", files.len(), size_label(total)),
+                );
+                for file in files {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Remove").clicked() {
+                            node.view.lock().unwrap().remove_file(&file.path);
+                        }
+                        let name = file.path.file_name().unwrap_or_default().to_string_lossy();
                         ui.add(egui::Label::new(bold(name.as_ref(), 16.)).truncate())
                             .on_hover_text(name);
-                        if let Some((_, Some(size))) = self.staged_file {
-                            secondary(ui, size_label(size));
-                        }
                     });
-                });
+                }
             });
-        } else if full_button(ui, "Choose file…").clicked() {
+        }
+        if full_button(
+            ui,
+            if files.is_empty() {
+                "Choose files…"
+            } else {
+                "Add files…"
+            },
+        )
+        .clicked()
+        {
             platform::pick_file(&node);
+        }
+        let notice = node.view.lock().unwrap().selection_notice.clone();
+        if !notice.is_empty() {
+            ui.colored_label(AMBER, notice);
         }
         card(ui, |ui| {
             if peers.is_empty() && self.core.discovery.is_some() {
@@ -462,6 +474,7 @@ impl App {
         let node = self.core.node.clone();
         let Incoming {
             name,
+            files,
             size,
             peer,
             code,
@@ -469,6 +482,9 @@ impl App {
         card(ui, |ui| {
             ui.label(bold("Incoming request", 14.));
             ui.label(bold(&name, 17.));
+            for file in &files {
+                secondary(ui, format!("{} · {}", file.name, size_label(file.size)));
+            }
             secondary(
                 ui,
                 format!("{} · From {}", size_label(size), &peer.to_string()[..12]),
@@ -497,7 +513,7 @@ impl App {
                     }
                     self.remember = false;
                     node.view.lock().unwrap().selecting_destination = true;
-                    platform::destination(&name, &node);
+                    platform::destination(&name, &code, !files.is_empty(), &node);
                 }
             });
         });
@@ -574,6 +590,7 @@ impl App {
         let node = &self.core.node;
         let Transfer {
             status,
+            resumable,
             progress,
             code,
             completed,
@@ -581,7 +598,13 @@ impl App {
             trust_target,
             verify_sender,
         } = transfer;
-        if status.is_empty() && progress.is_none() && code.is_empty() && completed.is_none() {
+        crate::batch_actions(ui, &self.core.rt, node, resumable);
+        if resumable.is_empty()
+            && status.is_empty()
+            && progress.is_none()
+            && code.is_empty()
+            && completed.is_none()
+        {
             secondary(ui, "No transfers yet");
             return;
         }
