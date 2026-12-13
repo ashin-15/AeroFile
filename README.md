@@ -30,8 +30,8 @@ Pick a device, share files, and see when the recipient has saved and verified th
   <tbody>
     <tr>
       <td align="center">
-        <img src="assets/screenshots/linux-send.png" width="620" alt="Linux Send view with a file chosen and an Android device listed under Nearby devices"><br>
-        <sub>Choose a file and find a nearby device.</sub><br><br>
+        <img src="assets/screenshots/linux-send.png" width="620" alt="Linux Review step with one file, its size and the selected recipient"><br>
+        <sub>Review the files and recipient before sending.</sub><br><br>
         <img src="assets/screenshots/linux-confirmed.png" width="620" alt="Linux Transfers view showing that the recipient saved and verified the file"><br>
         <sub>See when the recipient has saved and verified it.</sub>
       </td>
@@ -43,7 +43,7 @@ Pick a device, share files, and see when the recipient has saved and verified th
   </tbody>
 </table>
 
-*From a Linux-to-Android pilot transfer. The invitation QR code and pairing details are redacted.*
+*Linux shows a local desktop transfer. Android shows a pilot request with pairing details redacted.*
 
 ## Why AeroFile?
 
@@ -62,8 +62,8 @@ AeroFile supports up to **256 files per batch**. Both devices need a batch-capab
 
 1. Open AeroFile on both devices. On the destination, open **Receive** and enable discovery.
 2. On the sender, open **Send** and choose one or more files. On Linux, you can also drop files into the window. On Android, you can share them from another app.
-3. Review the selection, pick a device, and send. The recipient approves the batch once and chooses one folder. On Android, choose a writable on-device folder, such as a subfolder under Documents.
-4. Check **Transfers** for confirmation. If a batch is interrupted, enable receiving on the recipient again and select **Resume** on the sender.
+3. Choose a device. On Linux, check **Review** and press **Send** with the file count and recipient. **Back** changes the device; **Edit files** adds or removes files. The recipient approves the batch once and chooses one folder. On Android, choose a writable on-device folder, such as a subfolder under Documents.
+4. Check **Transfers** for confirmation. On Linux, wait for **Saved and verified** even if the byte counter reaches 100%. If a batch is interrupted, enable receiving on the recipient again and select **Resume** on the sender.
 
 ## Build and run
 

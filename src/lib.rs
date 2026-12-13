@@ -41,7 +41,8 @@ fn launch(options: eframe::NativeOptions) -> eframe::Result {
                 if path.is_file() {
                     core.node.add_files(vec![path], 0);
                 } else {
-                    core.node.note("The supplied path is not a regular file");
+                    core.node.view.lock().unwrap().selection_notice =
+                        "The supplied path is not a regular file".into();
                 }
             }
             #[cfg(target_os = "android")]
@@ -73,6 +74,7 @@ fn android_main(app: android_activity::AndroidApp) {
     }
 }
 
+#[cfg(target_os = "android")]
 fn batch_actions(
     ui: &mut eframe::egui::Ui,
     rt: &tokio::runtime::Runtime,
