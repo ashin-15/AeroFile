@@ -7,8 +7,6 @@ bin_dir=${AEROFILE_BIN_DIR:-"$HOME/.local/bin"}
 data_dir=${XDG_DATA_HOME:-"$HOME/.local/share"}
 target_dir=${CARGO_TARGET_DIR:-target}
 binary="$bin_dir/aerofile"
-applications="$data_dir/applications"
-icons="$data_dir/icons/hicolor/scalable/apps"
 
 if [[ $bin_dir != /* || $data_dir != /* || $binary == *[=$'\n\r\t']* ]]; then
     printf '%s\n' 'Use absolute install directories and keep the binary path free of = and control characters.' >&2
@@ -33,6 +31,10 @@ case $# in
         ;;
 esac
 
+# Stage package files without putting the temporary root in the launcher.
+bin_dir=${DESTDIR:-}$bin_dir
+applications="${DESTDIR:-}$data_dir/applications"
+icons="${DESTDIR:-}$data_dir/icons/hicolor/scalable/apps"
 install -d -- "$bin_dir" "$applications" "$icons"
 stage=$(mktemp -d "$bin_dir/.aerofile-install.XXXXXX")
 trap 'rm -f -- "$stage/aerofile" "$stage/aerofile.desktop"; rmdir -- "$stage"' EXIT
@@ -55,8 +57,13 @@ if command -v desktop-file-validate >/dev/null; then
 fi
 
 install -m 0755 -- "$source_binary" "$stage/aerofile"
-mv -fT -- "$stage/aerofile" "$binary"
+mv -fT -- "$stage/aerofile" "${DESTDIR:-}$binary"
 install -m 0644 -- assets/aerofile.svg "$icons/aerofile.svg"
 install -m 0644 -- "$stage/aerofile.desktop" "$applications/aerofile.desktop"
+
+if [[ -n ${DESTDIR:-} ]]; then
+    printf 'Staged AeroFile at %s\n' "$DESTDIR$binary"
+    exit 0
+fi
 
 printf 'Installed AeroFile at %s\nLaunch AeroFile from your application menu.\n' "$binary"
