@@ -89,7 +89,7 @@ components:
     height: "42px"
   navigation-compact:
     typography: "{typography.compact-label}"
-    height: "46px"
+    height: "52px"
   card:
     backgroundColor: "{colors.panel}"
     textColor: "{colors.text}"
@@ -206,7 +206,7 @@ Primary actions use a periwinkle fill and a bold dark label. Secondary buttons u
 
 ### Cards and device rows
 
-Cards group one task or a related status. The file chooser changes from its blue fill to selected blue with a cyan border during a file drag. Nearby devices use a full-width selectable row (54 pt tall), with cyan text for the selected device. Truncated names have hover text with the full name.
+Cards group one task or a related status. A supported file drag covers the window with a selected-blue overlay and cyan border. Hover over a selected filename to check its local path. Nearby devices use a full-width selectable row (54 pt tall), with cyan text for the selected device. Truncated names have hover text with the full name.
 
 ### Navigation
 
@@ -214,13 +214,13 @@ The rail uses left-aligned labels in vertically arranged controls (42 pt tall). 
 
 ### Manual connection
 
-Enter invitation opens the centered modal from the Device step. The modal uses the standard panel material and 18 pt padding. Its content width is capped at 352 pt and constrained by the window width minus 86 pt. A single-line field takes an address or invitation and receives focus on opening and after a failed check. Use device and Cancel sit below the field. A pending check changes Use device to Checking… and an error appears below the field. Closing the modal returns focus to Enter invitation.
+Enter invitation opens the centered modal from the Device step. The modal uses the standard panel material and 18 pt padding. Its content width is capped at 352 pt and constrained by the window width minus 86 pt. A single-line field takes an address or invitation and receives focus on opening and after a failed check. Use device and Cancel sit below the field. A pending check changes Use device to Checking… and an error appears below the field. Cancelling returns focus to Enter invitation. Choosing a valid device advances to Review without sending.
 
 ### Invitation and transfer status
 
 Receive centers the receiving switch when off and shows discovery status and the invitation when on. A pending request replaces these controls until the recipient chooses Accept and save or Decline. The invitation pairs a real QR with a copy button and available addresses. Copy feedback changes the button text for two seconds.
 
-Transfer activity shows the current state first, then a blue progress bar with bytes and percentage when available. Ordinary transfer phases use the default text color, verification uses green, pause or decline uses amber, and errors use rose. A verified received file can be reopened below the current activity.
+Transfer activity shows the current state first, then a blue progress bar with bytes and percentage when available. Active phases use cyan, confirmed saves use green, and interrupted or declined transfers use amber. Reaching 100% alone does not show success. Validation and open errors use rose. A verified received file can be reopened below the current activity.
 
 ## Do's and Don'ts
 

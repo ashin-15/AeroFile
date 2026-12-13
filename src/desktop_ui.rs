@@ -90,6 +90,7 @@ pub(crate) struct App {
     core: Arc<AppCore>,
     page: Page,
     step: Step,
+    review_id: u64,
     advance_after_pick: bool,
     activity: Option<transfer::Details>,
     sending: Option<tokio::task::JoinHandle<()>>,
@@ -117,6 +118,7 @@ impl App {
             } else {
                 Step::Device
             },
+            review_id: 0,
             advance_after_pick: false,
             activity: None,
             sending: None,
@@ -160,7 +162,6 @@ impl App {
                 Button::selectable(selected, (label, egui::Atom::grow()))
             };
             let response = ui.add_sized([width, if compact { 52. } else { 42. }], button);
-            focus_ring(ui, &response);
             if compact && selected {
                 ui.painter().hline(
                     response.rect.x_range(),
@@ -168,7 +169,7 @@ impl App {
                     Stroke::new(2.0_f32, FOCUS),
                 );
             }
-            if response.clicked() {
+            if response.activated(ui) {
                 self.page = page;
             }
         }
@@ -201,9 +202,6 @@ impl App {
             return;
         }
         steps(ui, self.step);
-        if state.notice == "The supplied path is not a regular file" && state.files.is_empty() {
-            ui.colored_label(AMBER, &state.notice);
-        }
         if !state.selection_notice.is_empty() {
             ui.colored_label(AMBER, &state.selection_notice);
         }
@@ -213,13 +211,13 @@ impl App {
                 headline(ui, "What are you sending?");
                 let mut pick = false;
                 if state.files.is_empty() {
-                    pick = drop_area(ui, !self.choosing()).clicked();
+                    pick = drop_area(ui, !self.choosing()).activated(ui);
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(bold(&summary, 14.));
                         pick = ui
                             .add_enabled(!self.choosing(), link("+ Add files…"))
-                            .clicked();
+                            .activated(ui);
                     });
                     if let Some(path) = files(ui, &state.files, !self.choosing()) {
                         let mut view = node.view.lock().unwrap();
@@ -230,7 +228,7 @@ impl App {
                         ui.add_space((ui.available_width() - 160.).max(0.));
                         if ui
                             .add_enabled(!self.choosing(), primary("Choose device  →"))
-                            .clicked()
+                            .activated(ui)
                         {
                             self.step = Step::Device;
                         }
@@ -245,7 +243,7 @@ impl App {
                 headline(ui, "Choose a device");
                 self.devices(ui, state, node);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(link("← Files")).clicked() {
+                    if ui.add(link("← Files")).activated(ui) {
                         self.step = Step::Files;
                     }
                     muted(ui, summary);
@@ -254,12 +252,12 @@ impl App {
             Step::Review => {
                 ui.horizontal_wrapped(|ui| {
                     headline(ui, "Review your transfer");
-                    if ui.add(link("Edit files")).clicked() {
+                    if ui.add(link("Edit files")).activated(ui) {
                         self.step = Step::Files;
                     }
                 });
                 ui.add(
-                    egui::Label::new(bold(format!("\u{f108}  To  {}", self.selected_name), 14.))
+                    egui::Label::new(bold(format!("\u{f0c1}  To  {}", self.selected_name), 14.))
                         .wrap(),
                 );
                 let available = self.available(state);
@@ -270,7 +268,7 @@ impl App {
                 muted(ui, summary);
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(link("← Back")).clicked() {
+                    if ui.add(link("← Back")).activated(ui) {
                         self.step = Step::Device;
                     }
                     let label = format!(
@@ -288,12 +286,17 @@ impl App {
                             ui.add_enabled(ready, button)
                         })
                         .inner;
-                    if send.clicked() {
+                    if send.activated(ui) {
                         self.send(state, node);
                     }
                 });
             }
         }
+    }
+
+    fn review(&mut self) {
+        self.review_id += 1;
+        self.step = Step::Review;
     }
 
     fn available(&self, state: &DesktopView) -> bool {
@@ -321,8 +324,7 @@ impl App {
                 connect.request_focus();
                 self.focus_invitation = false;
             }
-            focus_ring(ui, &connect);
-            if connect.clicked() {
+            if connect.activated(ui) {
                 self.connect = Some(Connect::default());
             }
         });
@@ -334,6 +336,9 @@ impl App {
                     self.selected_name
                 ),
             );
+        }
+        if state.ad.starts_with("Nearby discovery unavailable") {
+            ui.colored_label(AMBER, &state.ad);
         }
         if state.peers.is_empty() {
             muted(
@@ -347,17 +352,17 @@ impl App {
             if ui
                 .push_id(peer.addr.id, |ui| device_row(ui, &peer.name, selected))
                 .inner
-                .clicked()
+                .activated(ui)
             {
                 self.recipient = Some(Recipient::Nearby(peer.addr.clone()));
                 self.selected_name.clone_from(&peer.name);
-                self.step = Step::Review;
+                self.review();
             }
         }
         if matches!(self.recipient, Some(Recipient::Manual { .. }))
-            && device_row(ui, &self.selected_name, true).clicked()
+            && device_row(ui, &self.selected_name, true).activated(ui)
         {
-            self.step = Step::Review;
+            self.review();
         }
         match node.remembered_routes() {
             Ok(routes) => {
@@ -367,10 +372,10 @@ impl App {
                 for (id, route) in routes {
                     let label = format!("Device {}", id.chars().take(12).collect::<String>());
                     let selected = matches!(&self.recipient,Some(Recipient::Remembered(current)) if *current==route);
-                    if device_row(ui, &label, selected).clicked() {
+                    if device_row(ui, &label, selected).activated(ui) {
                         self.recipient = Some(Recipient::Remembered(route));
                         self.selected_name = label;
-                        self.step = Step::Review;
+                        self.review();
                     }
                 }
             }
@@ -447,7 +452,8 @@ impl App {
                     ui.colored_label(GREEN, "Remembered device");
                 } else {
                     comparison(ui, &request.code);
-                    ui.checkbox(&mut self.remember_sender, "Codes match · remember device");
+                    ui.checkbox(&mut self.remember_sender, "Codes match · remember device")
+                        .activated(ui);
                 }
                 if let Some(error) = &self.trust_error {
                     ui.colored_label(RED, error);
@@ -455,7 +461,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(!self.choosing(), primary("Accept and save…"))
-                        .clicked()
+                        .activated(ui)
                     {
                         if self.remember_sender
                             && let Err(error) = node.remember(request.peer)
@@ -473,7 +479,7 @@ impl App {
                     }
                     if ui
                         .add_enabled(!self.choosing(), Button::new("Decline"))
-                        .clicked()
+                        .activated(ui)
                         && let Some(current) = {
                             let mut view = node.view.lock().unwrap();
                             let current = view.request.take_if(|r| r.code == request.code);
@@ -504,7 +510,7 @@ impl App {
             if color == AMBER {
                 muted(ui, "Share an invitation to connect directly.");
             }
-            let clicked = ui.button("Disable receiving").clicked();
+            let clicked = ui.button("Disable receiving").activated(ui);
             ui.separator();
             self.invitation_card(ui, node);
             clicked
@@ -585,7 +591,7 @@ impl App {
                             } else {
                                 "Copy invitation"
                             })
-                            .clicked()
+                            .activated(ui)
                         {
                             ui.ctx().copy_text(token);
                             self.copied_until = Some(Instant::now() + Duration::from_secs(2));
@@ -622,7 +628,7 @@ impl App {
                         format!("Device {}", &addr.id.to_string()[..12])
                     };
                     self.recipient = Some(Recipient::Manual { addr, verify });
-                    self.step = Step::Review;
+                    self.review();
                     return;
                 }
                 Ok(Err(error)) => {
@@ -696,7 +702,7 @@ impl App {
                             "Use device"
                         }),
                     );
-                    if submit.clicked() || (ready && enter) {
+                    if submit.activated(ui) || (ready && enter) {
                         let target = connect.input.trim().to_owned();
                         let (send, receive) = oneshot::channel();
                         connect.error = None;
@@ -709,7 +715,7 @@ impl App {
                             ctx.request_repaint();
                         });
                     }
-                    cancel = ui.button("Cancel").clicked();
+                    cancel = ui.button("Cancel").activated(ui);
                 });
             });
         if cancel || modal.should_close() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -740,13 +746,15 @@ impl eframe::App for App {
         {
             self.drop_worker = None;
         }
+        let sending = self.sending.as_ref().is_some_and(|job| !job.is_finished());
         let state = {
             let view = node.view.lock().unwrap();
             let mut state = DesktopView::from(&*view);
-            state.busy = node.slot.available_permits() == 0
-                || self.sending.as_ref().is_some_and(|job| !job.is_finished());
+            state.busy = node.slot.available_permits() == 0 || sending;
             state
         };
+        self.activity
+            .take_if(|details| !details.belongs_to(&state.notice, sending));
         if !self.choosing()
             && std::mem::take(&mut self.advance_after_pick)
             && !state.files.is_empty()
@@ -766,15 +774,21 @@ impl eframe::App for App {
             }
             self.request_code = request;
         }
-        let can_drop =
-            !state.busy && state.request.is_none() && self.connect.is_none() && !self.choosing();
+        let can_drop = !state.busy
+            && state.request.is_none()
+            && self.connect.is_none()
+            && self.file_dialog.is_none();
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if can_drop && !dropped.is_empty() {
             let count = dropped.len();
             let paths: Vec<_> = dropped.into_iter().filter_map(|f| f.path).collect();
             let node = node.clone();
-            self.advance_after_pick = state.files.is_empty();
+            self.advance_after_pick |= state.files.is_empty();
+            let previous = self.drop_worker.take();
             self.drop_worker = Some(std::thread::spawn(move || {
+                if let Some(previous) = previous {
+                    let _ = previous.join();
+                }
                 let missing = count - paths.len();
                 node.add_files(paths, missing);
             }));
@@ -822,13 +836,13 @@ impl eframe::App for App {
                 }
                 if self.page != Page::Send {
                     if state.request.is_some() && self.page == Page::Settings {
-                        if ui.add(link("Incoming request  →")).clicked() {
+                        if ui.add(link("Incoming request  →")).activated(ui) {
                             self.page = Page::Receive;
                         }
                     } else if state.busy
                         && state.request.is_none()
                         && self.page != Page::Transfers
-                        && ui.add(link("Review transfer  →")).clicked()
+                        && ui.add(link("Review transfer  →")).activated(ui)
                     {
                         self.page = Page::Transfers;
                     }
@@ -843,7 +857,9 @@ impl eframe::App for App {
                         .id_salt((
                             page.title(),
                             (page == Page::Send).then_some(self.step),
-                            state.request.is_some(),
+                            (page == Page::Send && self.step == Step::Review)
+                                .then_some(self.review_id),
+                            self.request_code.as_deref(),
                             state.verify_sender,
                         ))
                         .auto_shrink([false; 2])
@@ -921,8 +937,16 @@ impl From<&View> for DesktopView {
             files: view.files.clone(),
             selection_notice: view.selection_notice.clone(),
             resumable: view.resumable.clone(),
-            notice: view.notice.clone(),
-            ad: view.advertisement.clone(),
+            notice: if view.notice.starts_with("Nearby discovery unavailable:") {
+                String::new()
+            } else {
+                view.notice.clone()
+            },
+            ad: if view.notice.starts_with("Nearby discovery unavailable:") {
+                view.notice.clone()
+            } else {
+                view.advertisement.clone()
+            },
             request: view.request.as_ref().map(|request| Incoming {
                 name: request.offer.name.clone(),
                 files: request.files.clone(),

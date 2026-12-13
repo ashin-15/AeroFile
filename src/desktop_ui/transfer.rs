@@ -25,6 +25,34 @@ impl Details {
                 .collect(),
         }
     }
+    // Resumed receives can skip the request entirely. An incoming batch notice
+    // identifies neither peer nor manifest, so it cannot reuse a prior snapshot.
+    pub(super) fn belongs_to(&self, notice: &str, sending: bool) -> bool {
+        if self.sent_paths.is_empty() {
+            return matches!(
+                notice,
+                "Choosing a save location" | "You declined the request"
+            ) || (self.files.len() == 1
+                && matches!(notice, "Receiving" | "Received and verified"));
+        }
+        if verified(notice) {
+            return if self.sent_paths.len() == 1 {
+                notice == "Recipient saved and verified the file"
+            } else {
+                notice
+                    == format!(
+                        "Recipient saved and verified all {} files",
+                        self.sent_paths.len()
+                    )
+            };
+        }
+        sending
+            || matches!(
+                notice,
+                "Recipient declined" | "Recipient declined the batch"
+            )
+    }
+
     pub(super) fn incoming(request: &Incoming) -> Self {
         Self {
             sent_paths: Vec::new(),
@@ -144,22 +172,25 @@ impl App {
                 self.pairing(ui, state, node);
                 if !state.busy && !self.choosing() {
                     if verified(&state.notice) {
-                        if ui.add(primary("Send more files")).clicked() {
-                            if let Some(details) = &mut self.activity
+                        if ui.add(primary("Send more files")).activated(ui) {
+                            if let Some(details) = &self.activity
                                 && !details.sent_paths.is_empty()
+                                && details.belongs_to(&state.notice, false)
                             {
                                 let mut view = node.view.lock().unwrap();
-                                if view.files.iter().map(|f| &f.path).eq(&details.sent_paths) {
+                                if view.notice == state.notice
+                                    && view.files.iter().map(|f| &f.path).eq(&details.sent_paths)
+                                {
                                     view.files.clear();
                                     view.selection_notice.clear();
                                     self.recipient = None;
                                 }
-                                details.sent_paths.clear();
+                                self.activity = None;
                             }
                             self.step = Step::Files;
                             self.page = Page::Send;
                         }
-                    } else if ui.add(link("Back to Send")).clicked() {
+                    } else if ui.add(link("Back to Send")).activated(ui) {
                         self.page = Page::Send;
                     }
                 }
@@ -171,8 +202,8 @@ impl App {
                 for (id, label) in &state.resumable {
                     ui.add(egui::Label::new(label).wrap());
                     ui.horizontal(|ui| {
-                        let resume = ui.add(primary("Resume")).clicked();
-                        if ui.button("Discard").clicked() || resume {
+                        let resume = ui.add(primary("Resume")).activated(ui);
+                        if ui.button("Discard").activated(ui) || resume {
                             self.activity = None;
                             let id = id.clone();
                             let node = node.clone();
@@ -202,7 +233,7 @@ impl App {
                 ))
                 .wrap(),
             );
-            if ui.button("Open received file").clicked() {
+            if ui.button("Open received file").activated(ui) {
                 self.open_error = if path.is_file() {
                     platform::open(path)
                         .err()
@@ -222,7 +253,7 @@ impl App {
         }
     }
     fn pairing(&self, ui: &mut egui::Ui, state: &DesktopView, node: &Arc<Engine>) {
-        if state.paused && ui.button("Continue on mobile data").clicked() {
+        if state.paused && ui.button("Continue on mobile data").activated(ui) {
             node.allow_meter();
         }
         if state.code.is_empty() {
@@ -238,7 +269,7 @@ impl App {
                         } else {
                             Button::new(label)
                         })
-                        .clicked()
+                        .activated(ui)
                     {
                         let mut view = node.view.lock().unwrap();
                         if view.code == state.code
@@ -251,7 +282,7 @@ impl App {
             });
         } else if let Some(target) = &state.trust_target
             && !node.trusted(target.id)
-            && ui.button("Codes match · remember device").clicked()
+            && ui.button("Codes match · remember device").activated(ui)
             && let Err(error) = node.remember_route(target)
         {
             node.note(error.to_string());
@@ -263,6 +294,19 @@ impl App {
 mod tests {
     use super::*;
 
+    // A resumed incoming batch has no new request to replace the last draft.
+    #[test]
+    fn incoming_receipt_cannot_claim_declined_outgoing_files() {
+        let files = ["Cargo.toml", "README.md"].map(|name| SelectedFile {
+            path: PathBuf::from(name),
+            size: std::fs::metadata(name).unwrap().len(),
+        });
+        let details = Details::outgoing("Studio", &files);
+        assert!(details.belongs_to("Recipient declined the batch", false));
+        assert!(!details.belongs_to("Received and verified all 2 files", false));
+        assert!(details.belongs_to("Recipient saved and verified all 2 files", false));
+    }
+
     // Desktop receipt requirement: byte completion is not a verified save.
     #[test]
     fn full_progress_waits_for_confirmation() {
@@ -271,7 +315,6 @@ mod tests {
         assert_ne!(color, GREEN);
     }
 
-    // Regression: the desktop rendered successful batch receipts as errors.
     #[test]
     fn both_directions_recognize_single_and_batch_receipts() {
         for notice in [

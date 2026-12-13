@@ -1,17 +1,24 @@
 use super::*;
 use egui::{Align2, Pos2, Response, Sense, Shape, Ui, pos2, vec2};
 
-pub(super) fn focus_ring(ui: &Ui, response: &Response) {
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            response.rect.expand(2.),
-            8.,
-            Stroke::new(1.5_f32, FOCUS),
-            egui::StrokeKind::Inside,
-        );
-    }
-    if response.gained_focus() {
-        response.scroll_to_me(None);
+pub(super) trait Action {
+    fn activated(&self, ui: &Ui) -> bool;
+}
+impl Action for Response {
+    fn activated(&self, ui: &Ui) -> bool {
+        let response = self;
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                response.rect.expand(2.),
+                8.,
+                Stroke::new(1.5_f32, FOCUS),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
+        response.clicked()
     }
 }
 pub(super) fn link(label: &str) -> Button<'_> {
@@ -113,7 +120,7 @@ pub(super) fn empty(ui: &mut Ui, page: Page, title: &str, message: &str, action:
         } else {
             primary(action)
         })
-        .clicked()
+        .activated(ui)
     })
     .inner
 }
@@ -130,7 +137,7 @@ pub(super) fn badge(ui: &mut Ui, icon: &str, color: Color32) {
     );
 }
 pub(super) fn device_row(ui: &mut Ui, name: &str, selected: bool) -> Response {
-    let label = bold(format!("\u{f108}  {name}"), 13.).color(if selected { FOCUS } else { TEXT });
+    let label = bold(format!("\u{f0c1}  {name}"), 13.).color(if selected { FOCUS } else { TEXT });
     let button = Button::new((
         label,
         egui::Atom::grow(),
@@ -139,11 +146,8 @@ pub(super) fn device_row(ui: &mut Ui, name: &str, selected: bool) -> Response {
     .fill(if selected { SELECTED } else { PANEL })
     .stroke(Stroke::new(1.0_f32, if selected { FOCUS } else { BORDER }))
     .truncate();
-    let response = ui
-        .add_sized([ui.available_width(), 54.], button)
-        .on_hover_text(name);
-    focus_ring(ui, &response);
-    response
+    ui.add_sized([ui.available_width(), 54.], button)
+        .on_hover_text(name)
 }
 pub(super) fn files<'a>(
     ui: &mut Ui,
@@ -159,7 +163,9 @@ pub(super) fn files<'a>(
             }
             let name = file.path.file_name().unwrap_or_default().to_string_lossy();
             if ui
-                .push_id(&file.path, |ui| file_row(ui, &name, file.size, editable))
+                .push_id(&file.path, |ui| {
+                    local_file_row(ui, &name, file.size, editable, Some(&file.path))
+                })
                 .inner
             {
                 remove = Some(file.path.as_path());
@@ -169,6 +175,9 @@ pub(super) fn files<'a>(
     remove
 }
 pub(super) fn file_row(ui: &mut Ui, name: &str, size: u64, editable: bool) -> bool {
+    local_file_row(ui, name, size, editable, None)
+}
+fn local_file_row(ui: &mut Ui, name: &str, size: u64, editable: bool, path: Option<&Path>) -> bool {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.;
         let photo = matches!(
@@ -194,16 +203,21 @@ pub(super) fn file_row(ui: &mut Ui, name: &str, size: u64, editable: bool) -> bo
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.set_width(w);
-                ui.add(egui::Label::new(bold(name, 13.)).wrap())
-                    .on_hover_text(name);
+                let label = ui.add(egui::Label::new(bold(name, 13.)).wrap());
+                if let Some(path) = path {
+                    label.on_hover_text(path.display().to_string());
+                }
             },
         );
         ui.label(RichText::new(size_label(size)).color(MUTED).size(12.));
         editable
             && ui
                 .add(Button::new(RichText::new("×").size(17.).color(MUTED)).frame(false))
-                .on_hover_text(format!("Remove {name}"))
-                .clicked()
+                .on_hover_text(format!(
+                    "Remove {}",
+                    path.unwrap_or_else(|| Path::new(name)).display()
+                ))
+                .activated(ui)
     })
     .inner
 }
