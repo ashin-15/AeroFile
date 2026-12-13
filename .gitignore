@@ -3,3 +3,6 @@
 /android/**/build
 /android/local.properties
 /android/app/src/main/jniLibs
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/*.pkg.tar.*

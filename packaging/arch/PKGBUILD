@@ -1,0 +1,25 @@
+pkgname=aerofile
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Transfer files between nearby devices'
+arch=('x86_64')
+url='https://github.com/ashin-15/AeroFile'
+license=('LicenseRef-Unknown' 'OFL-1.1')
+depends=('glibc' 'gcc-libs' 'hicolor-icon-theme' 'libglvnd' 'libx11' 'libxcursor'
+         'libxi' 'libxkbcommon-x11' 'libxrandr' 'wayland' 'xdg-desktop-portal' 'xdg-utils')
+makedepends=('cargo' 'desktop-file-utils')
+optdepends=('vulkan-icd-loader: Vulkan graphics backend')
+# Rust’s linker cannot read GCC LTO objects from bundled SQLite.
+options=(!lto)
+
+build() {
+    cd "$startdir/../.."
+    cargo build --locked --release --bin aerofile --target-dir "$srcdir/target"
+}
+
+package() {
+    cd "$startdir/../.."
+    DESTDIR="$pkgdir" AEROFILE_BIN_DIR=/usr/bin XDG_DATA_HOME=/usr/share \
+        ./scripts/install-local.sh --prebuilt "$srcdir/target/release/aerofile"
+    install -Dm644 assets/fonts/OFL.txt "$pkgdir/usr/share/licenses/$pkgname/OFL.txt"
+}

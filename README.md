@@ -71,7 +71,19 @@ AeroFile supports up to **256 files per batch**. Both devices need a batch-capab
 
 On Linux, install a Rust toolchain, working Wayland or X11 graphics drivers, and your desktop's XDG file chooser portal. Start AeroFile with `cargo run --locked`. To open with a file preselected, append `-- /path/to/file`. Desktop drag-and-drop uses X11, including XWayland on Wayland desktops. Set `AEROFILE_NATIVE_WAYLAND=1` to use native Wayland with the file picker.
 
-Run `./scripts/install-local.sh` to build the Linux release and add AeroFile to your application menu. The script installs the executable in `~/.local/bin` and the launcher and icon under `${XDG_DATA_HOME:-~/.local/share}`. Run it again to update the installation.
+#### Install or update for your user
+
+From the repository root, run `./scripts/install-local.sh` without sudo. This builds a locked release and installs the executable in `~/.local/bin` and the launcher and icon under `${XDG_DATA_HOME:-~/.local/share}`. After updating the checkout, repeat the same command. For a prebuilt release, run `./scripts/install-local.sh --prebuilt /absolute/path/to/aerofile` instead, using the new executable on each update.
+
+#### Build an Arch Linux package (x86_64)
+
+With `base-devel`, `cargo`, `desktop-file-utils` and the runtime dependencies listed in `packaging/arch/PKGBUILD` installed, run this from the repository root as a regular user:
+
+```sh
+(cd packaging/arch && makepkg)
+```
+
+The recipe builds the current checkout with `Cargo.lock` and stages the executable, launcher and icon under `/usr` in the package only. Run `pacman -Qlp packaging/arch/aerofile-*.pkg.tar.zst` to inspect the default output without installing it. To rebuild the same package version after updating the checkout, use `makepkg -f` in `packaging/arch`.
 
 ### Android
 
