@@ -4,11 +4,14 @@ use crate::{
     engine::{Engine, SelectedFile, View, invite, resolve},
     platform,
 };
+use anyhow::Context as _;
 use eframe::egui::{
     self, Button, Color32, FontData, FontFamily, FontId, Frame, Margin, RichText, Stroke, Vec2,
 };
 use iroh::{EndpointAddr, EndpointId};
 use std::{
+    fs,
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
@@ -28,6 +31,10 @@ const SELECTED: Color32 = Color32::from_rgb(37, 51, 75);
 const GREEN: Color32 = Color32::from_rgb(158, 206, 173);
 const AMBER: Color32 = Color32::from_rgb(224, 175, 104);
 const RED: Color32 = Color32::from_rgb(249, 151, 161);
+const DEFAULT_INTERFACE_SCALE: u16 = 100;
+const MIN_INTERFACE_SCALE: u16 = 60;
+const MAX_INTERFACE_SCALE: u16 = 120;
+const INTERFACE_SCALE_STEP: u16 = 10;
 mod widgets;
 use widgets::*;
 mod transfer;
@@ -105,6 +112,8 @@ pub(crate) struct App {
     qr: Option<(String, egui::TextureHandle)>,
     copied_until: Option<Instant>,
     hostname: String,
+    interface_scale: u16,
+    scale_save_failed: bool,
     drop_worker: Option<std::thread::JoinHandle<()>>,
     file_dialog: Option<std::thread::JoinHandle<()>>,
 }
@@ -112,6 +121,9 @@ pub(crate) struct App {
 impl App {
     pub(crate) fn new(core: Arc<AppCore>, ctx: &egui::Context) -> Self {
         configure_style(ctx);
+        let interface_scale = load_interface_scale();
+        ctx.set_zoom_factor(f32::from(interface_scale) / 100.);
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
         Self {
             step: if core.node.view.lock().unwrap().files.is_empty() {
                 Step::Files
@@ -135,6 +147,8 @@ impl App {
             qr: None,
             copied_until: None,
             hostname: platform::device_name(),
+            interface_scale,
+            scale_save_failed: false,
             drop_worker: None,
             file_dialog: None,
         }
@@ -607,14 +621,65 @@ impl App {
         });
     }
 
-    fn settings_page(&self, ui: &mut egui::Ui) {
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
         heading(ui, "Device identity");
         property(ui, "Visible device name", &self.hostname);
         ui.separator();
         heading(ui, "Appearance");
+        let mut scale = self.interface_scale;
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Interface scale");
+            egui::ComboBox::from_id_salt("interface_scale")
+                .width(80.)
+                .height(240.)
+                .selected_text(format!("{scale}%"))
+                .show_ui(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 24.;
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    for percent in (MIN_INTERFACE_SCALE..=MAX_INTERFACE_SCALE)
+                        .step_by(usize::from(INTERFACE_SCALE_STEP))
+                    {
+                        ui.selectable_value(&mut scale, percent, format!("{percent}%"));
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+        });
+        self.set_interface_scale(ui.ctx(), scale);
+        if self.scale_save_failed {
+            ui.colored_label(AMBER, "Could not save interface scale. Change it to retry.");
+        }
         property(ui, "Theme", "Tokyo Night");
         property(ui, "Font", "JetBrains Mono Nerd Font");
     }
+
+    fn set_interface_scale(&mut self, ctx: &egui::Context, scale: u16) {
+        if scale == self.interface_scale {
+            return;
+        }
+        self.interface_scale = scale;
+        ctx.set_zoom_factor(f32::from(scale) / 100.);
+        self.scale_save_failed = save_interface_scale(scale).is_err();
+    }
+
+    fn handle_zoom_shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
+
+        let scale = ctx.input_mut(|input| {
+            if input.consume_shortcut(&ZOOM_RESET) {
+                DEFAULT_INTERFACE_SCALE
+            } else if input.consume_shortcut(&ZOOM_IN) || input.consume_shortcut(&ZOOM_IN_SECONDARY)
+            {
+                (self.interface_scale + INTERFACE_SCALE_STEP).min(MAX_INTERFACE_SCALE)
+            } else if input.consume_shortcut(&ZOOM_OUT) {
+                (self.interface_scale - INTERFACE_SCALE_STEP).max(MIN_INTERFACE_SCALE)
+            } else {
+                self.interface_scale
+            }
+        });
+        self.set_interface_scale(ctx, scale);
+    }
+
     fn connect_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut connect) = self.connect.take() else {
             return;
@@ -903,7 +968,30 @@ impl eframe::App for App {
             );
         }
         self.connect_dialog(ctx);
+        self.handle_zoom_shortcuts(ctx);
     }
+}
+
+fn load_interface_scale() -> u16 {
+    platform::interface_scale_path()
+        .ok()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| text.trim().parse::<u16>().ok())
+        .filter(|scale| {
+            (MIN_INTERFACE_SCALE..=MAX_INTERFACE_SCALE).contains(scale)
+                && scale.is_multiple_of(INTERFACE_SCALE_STEP)
+        })
+        .unwrap_or(DEFAULT_INTERFACE_SCALE)
+}
+
+fn save_interface_scale(scale: u16) -> anyhow::Result<()> {
+    let path = platform::interface_scale_path()?;
+    let directory = path.parent().context("No interface scale directory")?;
+    fs::create_dir_all(directory)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    writeln!(file, "{scale}")?;
+    file.persist(path)?;
+    Ok(())
 }
 struct Incoming {
     name: String,

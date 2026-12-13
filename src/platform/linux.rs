@@ -36,6 +36,12 @@ pub fn root() -> Result<PathBuf> {
         .data_dir()
         .into())
 }
+pub(crate) fn interface_scale_path() -> Result<PathBuf> {
+    Ok(directories::ProjectDirs::from("sh", "AeroFile", "AeroFile")
+        .context("No application configuration directory")?
+        .config_dir()
+        .join("interface-scale"))
+}
 pub fn staging_dir(target: &Path, _: &Path) -> Result<tempfile::TempDir> {
     Ok(tempfile::tempdir_in(
         target.parent().context("Invalid destination")?,
