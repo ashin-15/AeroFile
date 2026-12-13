@@ -22,4 +22,4 @@ On Linux, users can browse for files, drop files into the window, or launch Aero
 
 ## Evidence on Hand
 
-The desktop plan and interactive prototype describe Send, Receive, Transfers, and Settings. The preview illustrates states with sample data. The app derives its device list and transfer states from its engine.
+The [desktop design](plan/DESKTOP-REDESIGN-PLAN.md) describes the guided Files → Device → Review sequence and the Receive, Transfers and Settings views. The [screenshots](README.md#screenshots) show a reviewed transfer and its confirmation. The app derives its device list and transfer states from its engine.

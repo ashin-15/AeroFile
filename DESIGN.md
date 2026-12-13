@@ -17,15 +17,14 @@ colors:
   attention: "#E0AF68"
   error: "#F997A1"
   drop-surface: "#26314A"
-  contours: "#354565"
 typography:
   display:
     fontFamily: "JetBrains Mono Nerd Font, monospace"
-    fontSize: "34px"
+    fontSize: "24px"
     fontWeight: 700
   display-compact:
     fontFamily: "JetBrains Mono Nerd Font, monospace"
-    fontSize: "28px"
+    fontSize: "20px"
     fontWeight: 700
   title:
     fontFamily: "JetBrains Mono Nerd Font, monospace"
@@ -56,9 +55,9 @@ spacing:
   card-padding-compact: "12px"
   card-stack: "10px"
   card-stack-compact: "7px"
-  page-stack: "12px"
-  page-stack-compact: "8px"
-  column-gap: "16px"
+  page-stack: "20px"
+  page-stack-compact: "14px"
+  guide-stack: "26px"
   button-inline: "11px"
   button-block: "6px"
   page-inset: "24px"
@@ -106,13 +105,13 @@ components:
     textColor: "{colors.text}"
     typography: "{typography.body}"
     rounded: "{rounded.control}"
-    height: "40px"
+    height: "54px"
   device-row-selected:
     backgroundColor: "{colors.selected}"
     textColor: "{colors.focus}"
     typography: "{typography.body}"
     rounded: "{rounded.control}"
-    height: "40px"
+    height: "54px"
   connect-field:
     backgroundColor: "{colors.field}"
     textColor: "{colors.text}"
@@ -134,7 +133,7 @@ components:
 
 AeroFile puts the current file, peer and transfer state in view with dark surfaces and consistent mono typography. The interface leads with the current destination and keeps the other destinations visible while the page scrolls.
 
-The blue file surface and its contour lines identify where to begin on Send. Elsewhere, neutral panels and brief status labels keep pairing, receiving and verification legible.
+The blue file surface and its postcard illustration identify where to begin on Send. Elsewhere, neutral panels and brief status labels keep pairing, receiving and verification legible.
 
 **Key Characteristics**
 
@@ -142,7 +141,7 @@ The blue file surface and its contour lines identify where to begin on Send. Els
 - Blue primary actions, cyan selection and plain-language status.
 - One bundled mono family for interface text and file details.
 
-The approved Linux desktop plan establishes Tokyo Night, JetBrains Mono Nerd Font, the Send, Receive, Transfers and Settings shell, and the paired Send cards. [Desktop redesign plan](DESKTOP-REDESIGN-PLAN.md)
+The approved Linux desktop plan establishes Tokyo Night, JetBrains Mono Nerd Font, the Send, Receive, Transfers and Settings shell, and the guided Files → Device → Review sequence. [Desktop redesign plan](plan/DESKTOP-REDESIGN-PLAN.md)
 
 ## Colors
 
@@ -167,7 +166,7 @@ Tokyo Night pairs cool dark surfaces with blue and cyan accents.
 - **Canvas and rail** establish the workspace and persistent navigation.
 - **Panel and control** establish the card and button layers. The address field uses a near-black fill. **Border** separates surfaces.
 - **Text and muted text** separate content from hints, paths and metrics.
-- **Selected blue** marks chosen rows and interactive states. **Drop surface and contours** belong to the file chooser.
+- **Selected blue** marks chosen rows and interactive states. **Drop surface and postcard** belong to the file chooser.
 
 **The Status Text Rule.** Pair meaningful status color with a readable label that names what happened or what needs attention.
 
@@ -177,27 +176,27 @@ The desktop bundles regular and bold JetBrains Mono Nerd Font. The native text r
 
 ### Hierarchy
 
-- **Display (34 pt, bold)** names the current destination. Compact windows use 28 pt bold.
+- **Display (24 pt, bold)** names the current step. Compact windows use 20 pt bold.
 - **Title (18 pt, bold)** names a card or dialog.
-- **Filename (14 pt, bold)** identifies the selected or saved file. The incoming request name uses 16 pt bold.
+- **Filename (14 pt, bold)** identifies the selected or saved file. File rows use 13 pt bold.
 - **Body (13 pt, regular)** carries labels, notes and transfer details. Primary button labels use the bold face at the same size.
 - **Compact labels (11 pt, regular)** preserve full destination names in bottom navigation.
 
 ## Layout
 
-Keep the shell visible and scroll each destination vertically. The left rail has a configured width of 220 pt at viewport widths of 950 pt and above and 164 pt from 590 pt. Below 590 pt, move navigation to an equal-width row at the bottom and move the brand into the workspace header. The workspace insets are 24 pt horizontally and 12 pt vertically with a rail, and 16 pt horizontally and 8 pt vertically with the bottom bar. The configured content width limit is 1080 pt.
+Keep the shell visible and scroll each destination vertically. At 590 pt and above, use a 164 pt rail with the brand and four labeled destinations. Below 590 pt, move navigation to the bottom and the brand into the workspace. Use 24 pt horizontal and 28 pt vertical insets with the rail and 16 pt horizontal and 12 pt vertical insets without it.
 
-On Send, place Choose a file and Send to in a 56:44 pair with a 16 pt gap once available content width reaches 490 pt. Below that width, stack them in the same reading order. Put Nearby devices below both layouts. Both cards use a minimum content height of 154 pt with the rail and 96 pt at compact window sizes. Cards use 16 pt internal padding and 10 pt internal vertical gaps with the rail, and 12 pt padding and 7 pt gaps in compact windows. The workspace's vertical spacing steps down from 12 pt to 8 pt.
+Center Send in a column up to 444 pt wide. Use 26 pt between groups. Mark the current step in cyan and earlier steps with green checks. The file drop target is 210 pt tall or 185 pt in compact windows. Keep the recipient and count on the final action. Other pages use up to 576 pt and 20 pt between groups. Compact layouts reduce spacing to 14 pt.
 
 ## Elevation & Depth
 
-At rest, cards rely on tonal surfaces and a one-point stroke. The navigation shell and workspace have their own tones. The centered manual connection dialog uses egui's dark backdrop with the flat panel frame and a one-point stroke. Contours are clipped to the right side of the file surface.
+At rest, cards rely on tonal surfaces and a one-point stroke. The navigation shell and workspace have their own tones. The centered manual connection dialog uses egui's dark backdrop with the flat panel frame and a one-point stroke.
 
-**The Surface Hierarchy Rule.** Establish resting card depth with fill and a one-point border. Reserve the contour motif for the file chooser.
+**The Surface Hierarchy Rule.** Establish resting card depth with fill and a one-point border. Reserve the postcard illustration for the file chooser.
 
 ## Shapes
 
-Use 14 pt corners for cards and the manual connection dialog, and 8 pt corners for styled control states. The file chooser shares the card radius and adds fine concentric arcs inside the surface. Invitation QR images retain square, high-contrast modules and a four-module quiet zone.
+Use 14 pt corners for cards and the manual connection dialog, and 8 pt corners for styled control states. The file chooser shares the card radius and centers the illustration and primary action. Invitation QR images retain square, high-contrast modules and a four-module quiet zone.
 
 ## Components
 
@@ -207,26 +206,26 @@ Primary actions use a periwinkle fill and a bold dark label. Secondary buttons u
 
 ### Cards and device rows
 
-Cards group one task or a related status. The file chooser changes from its blue fill to selected blue with a cyan border during a file drag. Nearby devices use a full-width selectable row (40 pt tall), with cyan text for the selected device. Truncated names have hover text with the full name.
+Cards group one task or a related status. The file chooser changes from its blue fill to selected blue with a cyan border during a file drag. Nearby devices use a full-width selectable row (54 pt tall), with cyan text for the selected device. Truncated names have hover text with the full name.
 
 ### Navigation
 
-The rail uses left-aligned labels in vertically arranged controls (42 pt tall). The bottom bar uses equal-width controls (46 pt tall) and keeps all four text labels visible. Selection uses cyan text and a dark blue fill. A cyan Incoming file button and an amber Review transfer button can appear in the header and link to the relevant destination.
+The rail uses left-aligned labels in vertically arranged controls (42 pt tall). The bottom bar uses equal-width controls (52 pt tall) and keeps all four text labels visible. Selection uses cyan text with a blue fill in the rail or a top rule in the bottom bar. Requests and active transfers link to the relevant destination.
 
 ### Manual connection
 
-Enter invitation opens the centered modal from the Send to card, above Send file. The modal uses the standard panel material and 18 pt padding. Its content width is capped at 430 pt and constrained by the window width minus 86 pt. A single-line field takes an address or invitation and receives focus on opening and after a failed check. Use device and Cancel sit below the field. A pending check changes Use device to Checking… and an error appears below the field. Closing the modal returns focus to Enter invitation.
+Enter invitation opens the centered modal from the Device step. The modal uses the standard panel material and 18 pt padding. Its content width is capped at 352 pt and constrained by the window width minus 86 pt. A single-line field takes an address or invitation and receives focus on opening and after a failed check. Use device and Cancel sit below the field. A pending check changes Use device to Checking… and an error appears below the field. Closing the modal returns focus to Enter invitation.
 
 ### Invitation and transfer status
 
-Receive leads with receiving and discovery status. The Invitation card comes next when receiving is enabled and no request is pending. A pending request moves above the invitation so Accept and save and Decline are easy to reach. The invitation pairs a real QR with a copy button and available addresses. Copy feedback changes the button text for two seconds.
+Receive centers the receiving switch when off and shows discovery status and the invitation when on. A pending request replaces these controls until the recipient chooses Accept and save or Decline. The invitation pairs a real QR with a copy button and available addresses. Copy feedback changes the button text for two seconds.
 
-Transfer activity shows the current state first, then a blue progress bar with bytes and percentage when available. Ordinary transfer phases use the default text color, verification uses green, pause or decline uses amber, and errors use rose. A verified received file can be reopened from the card below.
+Transfer activity shows the current state first, then a blue progress bar with bytes and percentage when available. Ordinary transfer phases use the default text color, verification uses green, pause or decline uses amber, and errors use rose. A verified received file can be reopened below the current activity.
 
 ## Do's and Don'ts
 
 - **Do** keep destination labels visible in both navigation layouts.
 - **Do** pair status colors with text and show progress together with bytes when available.
-- **Do** keep the contour treatment inside the file chooser.
-- **Don't** extend file chooser contours to other cards or the workspace background.
+- **Do** keep the postcard illustration inside the file chooser.
+- **Don't** extend file chooser artwork to other cards or the workspace background.
 - **Don't** use status color as the sole indicator of a transfer outcome.

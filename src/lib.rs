@@ -73,6 +73,7 @@ fn android_main(app: android_activity::AndroidApp) {
     }
 }
 
+#[cfg(target_os = "android")]
 fn batch_actions(
     ui: &mut eframe::egui::Ui,
     rt: &tokio::runtime::Runtime,

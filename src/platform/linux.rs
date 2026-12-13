@@ -55,12 +55,13 @@ pub fn pick_file(n: &Arc<Engine>) -> JoinHandle<()> {
 }
 pub fn destination(name: &str, code: &str, n: &Engine) -> Option<JoinHandle<()>> {
     // Keep the answer tied to this offer even if its sender disconnects while the picker is open.
-    let request = n
-        .view
-        .lock()
-        .unwrap()
-        .request
-        .take_if(|request| request.code == code)?;
+    let request = {
+        let mut view = n.view.lock().unwrap();
+        let request = view.request.take_if(|request| request.code == code)?;
+        view.notice = "Choosing a save location".into();
+        request
+    };
+    let view = n.view.clone();
     let name = name.to_owned();
     Some(thread::spawn(move || {
         let picker = rfd::FileDialog::new();
@@ -69,7 +70,11 @@ pub fn destination(name: &str, code: &str, n: &Engine) -> Option<JoinHandle<()>>
         } else {
             picker.pick_folder()
         };
-        let _ = request.answer.send(path);
+        let mut view = view.lock().unwrap();
+        let cancelled = path.is_none();
+        if request.answer.send(path).is_ok() && cancelled {
+            view.notice = "You declined the request".into();
+        }
     }))
 }
 pub fn open(path: &Path) -> Result<()> {
