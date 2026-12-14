@@ -31,7 +31,7 @@ const SELECTED: Color32 = Color32::from_rgb(37, 51, 75);
 const GREEN: Color32 = Color32::from_rgb(158, 206, 173);
 const AMBER: Color32 = Color32::from_rgb(224, 175, 104);
 const RED: Color32 = Color32::from_rgb(249, 151, 161);
-const DEFAULT_INTERFACE_SCALE: u16 = 100;
+const DEFAULT_INTERFACE_SCALE: u16 = 80;
 const MIN_INTERFACE_SCALE: u16 = 60;
 const MAX_INTERFACE_SCALE: u16 = 120;
 const INTERFACE_SCALE_STEP: u16 = 10;
@@ -632,14 +632,14 @@ impl App {
             egui::ComboBox::from_id_salt("interface_scale")
                 .width(80.)
                 .height(240.)
-                .selected_text(format!("{scale}%"))
+                .selected_text(interface_scale_label(scale))
                 .show_ui(ui, |ui| {
                     ui.spacing_mut().interact_size.y = 24.;
                     ui.spacing_mut().item_spacing.y = 2.;
                     for percent in (MIN_INTERFACE_SCALE..=MAX_INTERFACE_SCALE)
                         .step_by(usize::from(INTERFACE_SCALE_STEP))
                     {
-                        ui.selectable_value(&mut scale, percent, format!("{percent}%"));
+                        ui.selectable_value(&mut scale, percent, interface_scale_label(percent));
                     }
                 })
                 .response
@@ -972,24 +972,47 @@ impl eframe::App for App {
     }
 }
 
+fn interface_scale_label(scale: u16) -> String {
+    let half_percent = scale * 5 / 2;
+    if half_percent.is_multiple_of(2) {
+        format!("{}%", half_percent / 2)
+    } else {
+        format!("{}.5%", half_percent / 2)
+    }
+}
+
+fn parse_interface_scale(text: &str) -> Option<u16> {
+    let text = text.trim();
+    let (value, legacy) = match text.strip_prefix("v1:") {
+        Some(value) => (value, false),
+        None => (text, true),
+    };
+    let scale = value.parse::<u16>().ok()?;
+    if !(MIN_INTERFACE_SCALE..=MAX_INTERFACE_SCALE).contains(&scale)
+        || !scale.is_multiple_of(INTERFACE_SCALE_STEP)
+    {
+        return None;
+    }
+    Some(if legacy && scale == 100 { 80 } else { scale })
+}
+
 fn load_interface_scale() -> u16 {
     platform::interface_scale_path()
         .ok()
         .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|text| text.trim().parse::<u16>().ok())
-        .filter(|scale| {
-            (MIN_INTERFACE_SCALE..=MAX_INTERFACE_SCALE).contains(scale)
-                && scale.is_multiple_of(INTERFACE_SCALE_STEP)
-        })
+        .and_then(|text| parse_interface_scale(&text))
         .unwrap_or(DEFAULT_INTERFACE_SCALE)
 }
 
 fn save_interface_scale(scale: u16) -> anyhow::Result<()> {
-    let path = platform::interface_scale_path()?;
+    save_interface_scale_to(&platform::interface_scale_path()?, scale)
+}
+
+fn save_interface_scale_to(path: &Path, scale: u16) -> anyhow::Result<()> {
     let directory = path.parent().context("No interface scale directory")?;
     fs::create_dir_all(directory)?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    writeln!(file, "{scale}")?;
+    writeln!(file, "v1:{scale}")?;
     file.persist(path)?;
     Ok(())
 }
@@ -1193,4 +1216,46 @@ fn make_qr(ctx: &egui::Context, token: &str) -> Option<egui::TextureHandle> {
         }
     }
     Some(ctx.load_texture("desktop_invitation", image, egui::TextureOptions::NEAREST))
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+
+    #[test]
+    fn approved_scale_labels_and_legacy_preferences() {
+        for (raw, label, legacy) in [
+            (60, "75%", 60),
+            (70, "87.5%", 70),
+            (80, "100%", 80),
+            (90, "112.5%", 90),
+            (100, "125%", 80),
+            (110, "137.5%", 110),
+            (120, "150%", 120),
+        ] {
+            assert_eq!(interface_scale_label(raw), label);
+            assert_eq!(parse_interface_scale(&raw.to_string()), Some(legacy));
+            assert_eq!(parse_interface_scale(&format!("v1:{raw}")), Some(raw));
+        }
+        for invalid in ["", "abc", "50", "130", "85", "v2:100", "v1:"] {
+            assert_eq!(parse_interface_scale(invalid), None);
+        }
+        assert_eq!(DEFAULT_INTERFACE_SCALE, 80);
+    }
+
+    #[test]
+    fn approved_follow_default_keeps_new_larger_choice_on_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config/interface-scale");
+        save_interface_scale_to(&path, 100).unwrap();
+        for _ in 0..2 {
+            let stored = fs::read_to_string(&path).unwrap();
+            assert_eq!(stored, "v1:100\n");
+            assert_eq!(parse_interface_scale(&stored), Some(100));
+        }
+        let blocker = dir.path().join("not-a-directory");
+        fs::write(&blocker, "file").unwrap();
+        assert!(save_interface_scale_to(&blocker.join("interface-scale"), 80).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "v1:100\n");
+    }
 }
