@@ -29,6 +29,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.window.OnBackInvokedDispatcher
 import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONArray
 import java.io.File
@@ -84,6 +85,11 @@ class MainActivity : NativeActivity() {
             motionPreference,
         )
         publishMotionPreference()
+        // winit marks Back as handled, so Android's default never runs. Never finish() here: the
+        // native event loop does not exit when the Activity is destroyed, which hangs the app.
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
+            moveTaskToBack(true)
+        }
     }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); if (ready) consumeIntent() }
     private fun consumeIntent() {
