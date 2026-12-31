@@ -7,6 +7,7 @@ use std::{
 pub(super) const ALPN: &[u8] = b"aerofile/offer/2";
 pub const MAX_FILES: usize = 256;
 const FRAME_LIMIT: usize = 256 * 1024;
+pub(super) const SINGLE_CACHE: &str = "incoming-single";
 const RETENTION: i64 = 7 * 24 * 60 * 60;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -78,6 +79,7 @@ pub(super) fn initialize(db: &Database) -> Result<()> {
 impl View {
     pub fn remove_file(&mut self, path: &Path) {
         self.files.retain(|file| file.path != path);
+        self.release_unused(&[path.to_owned()]);
     }
 }
 
@@ -369,6 +371,7 @@ impl Engine {
         }
         self.clean_batch_cache("incoming-batches")?;
         self.clean_batch_cache("outgoing")?;
+        self.clean_batch_cache(SINGLE_CACHE)?;
         Ok(())
     }
 
@@ -1073,8 +1076,6 @@ mod tests {
             assert_eq!(source.metadata()?.len(), target.metadata()?.len());
         }
         tokio::join!(sender.ep.close(), receiver.ep.close());
-        sender.incoming.shutdown().await?;
-        receiver.incoming.shutdown().await?;
         Ok(elapsed)
     }
 
@@ -1122,8 +1123,6 @@ mod tests {
         let original = std::fs::metadata(&first_target)?;
         // The file exists, but the receipt transaction did not run before the crash.
         tokio::join!(sender.ep.close(), receiver.ep.close());
-        sender.incoming.shutdown().await?;
-        receiver.incoming.shutdown().await?;
         drop(sender);
         drop(receiver);
 
@@ -1147,6 +1146,114 @@ mod tests {
         assert!(receiver.view.lock().unwrap().request.is_none());
         assert!(sender.view.lock().unwrap().resumable.is_empty());
         tokio::join!(sender.ep.close(), receiver.ep.close());
+        Ok(())
+    }
+
+    /// Sends one file and returns whether the sender saw it saved. With `interrupt`, the receiver
+    /// accepts and is then stopped while paused, leaving its unfinished store behind.
+    async fn send_one(
+        sender: &Arc<Engine>,
+        receiver: &Engine,
+        source: &Path,
+        target: &Path,
+        interrupt: bool,
+    ) -> Result<bool> {
+        let addr = resolve(&format!("127.0.0.1:{}", receiver.port)).await?;
+        timeout(Duration::from_secs(10), async {
+            while receiver.slot.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        receiver.meter.send_replace(interrupt);
+        let send = tokio::spawn({
+            let sender = sender.clone();
+            let source = source.to_owned();
+            async move { sender.send_selection(addr, vec![source], false).await }
+        });
+        let request = pending_request(receiver).await?;
+        request.answer.send(Some(target.to_owned())).unwrap();
+        if interrupt {
+            timeout(Duration::from_secs(10), async {
+                while receiver
+                    .view
+                    .lock()
+                    .unwrap()
+                    .transfer
+                    .as_ref()
+                    .map(|transfer| &transfer.phase)
+                    != Some(&Phase::Paused)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            receiver.stop();
+        }
+        Ok(timeout(Duration::from_secs(20), send).await??.is_ok())
+    }
+
+    fn stores(state: &Path) -> Result<Vec<String>> {
+        let mut names = std::fs::read_dir(state.join(SINGLE_CACHE))?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+
+    // Intent: a single receive leaves no private copy once saved, an unfinished one stays for
+    // seven days, the old shared store goes, and the person's own files are never touched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_receive_keeps_a_private_copy_only_while_unfinished() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("receiver");
+        std::fs::create_dir_all(state.join("incoming/data"))?;
+        std::fs::write(
+            state.join("incoming/data/received"),
+            b"left by an earlier version",
+        )?;
+        let sender = endpoint(root.path().join("sender")).await?;
+        let receiver = endpoint(state.clone()).await?;
+        assert!(!state.join("incoming").exists());
+        receiver.receiving.store(true, Ordering::Release);
+
+        let [saved, recent, stale] = ["saved", "recent", "stale"].map(|name| {
+            let path = root.path().join(name);
+            std::fs::write(&path, name.repeat(1000)).map(|()| path)
+        });
+        let (saved, recent, stale) = (saved?, recent?, stale?);
+        let target = root.path().join("target");
+
+        assert!(!send_one(&sender, &receiver, &saved, &target, true).await?);
+        assert_eq!(stores(&state)?.len(), 1);
+        sender.add_files(vec![saved.clone()], 0);
+        let listed = sender.view.lock().unwrap().files[0].path.clone();
+        assert!(send_one(&sender, &receiver, &listed, &target, false).await?);
+        assert_eq!(stores(&state)?, Vec::<String>::new());
+        assert_eq!(std::fs::read(&target)?, std::fs::read(&saved)?);
+        // The row leaves the list after the verified save; the person's own file stays.
+        assert!(sender.view.lock().unwrap().files.is_empty());
+        assert!(saved.exists());
+
+        for source in [&recent, &stale] {
+            let unused = root.path().join("unused");
+            assert!(!send_one(&sender, &receiver, source, &unused, true).await?);
+        }
+        let recent_store = Hash::new(std::fs::read(&recent)?).to_string();
+        let stale_store = Hash::new(std::fs::read(&stale)?).to_string();
+        let age = |days: u64| SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+        for (store, days) in [(&recent_store, 6), (&stale_store, 8)] {
+            std::fs::File::options()
+                .write(true)
+                .open(state.join(SINGLE_CACHE).join(store).join("last-attempt"))?
+                .set_modified(age(days))?;
+        }
+        tokio::join!(sender.ep.close(), receiver.ep.close());
+        drop(receiver);
+        let receiver = endpoint(state.clone()).await?;
+        assert_eq!(stores(&state)?, [recent_store]);
+        assert_eq!(std::fs::read(&target)?, std::fs::read(&saved)?);
+        receiver.ep.close().await;
         Ok(())
     }
 }
