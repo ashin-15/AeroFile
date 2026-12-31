@@ -164,7 +164,7 @@ Tokyo Night pairs cool dark surfaces with blue and cyan accents.
 ### Neutral
 
 - **Canvas and rail** establish the workspace and persistent navigation.
-- **Panel and control** establish the card and button layers. The address field uses a near-black fill. **Border** separates surfaces.
+- **Panel and control** establish the card and button layers. The address field uses a near-black fill. **Border** separates surfaces. An unticked checkbox has a lighter outline of its own, at least 3:1 against the panel.
 - **Text and muted text** separate content from hints, paths and metrics.
 - **Selected blue** marks chosen rows and interactive states. **Drop surface and postcard** belong to the file chooser.
 
@@ -172,7 +172,7 @@ Tokyo Night pairs cool dark surfaces with blue and cyan accents.
 
 ## Typography
 
-The desktop bundles regular and bold JetBrains Mono Nerd Font. The native text renderer retains egui's fallback families for missing glyphs. Sizes below map from native egui points to the DESIGN.md token format.
+The desktop bundles regular and bold JetBrains Mono Nerd Font. The native text renderer retains egui's fallback families for missing glyphs. Sizes below map from native egui points to the DESIGN.md token format. Android multiplies its text sizes by the system font size, and its bottom navigation takes two rows when four labels no longer fit across.
 
 ### Hierarchy
 

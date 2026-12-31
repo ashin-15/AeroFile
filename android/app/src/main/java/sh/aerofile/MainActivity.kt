@@ -13,6 +13,7 @@ import android.app.job.JobInfo
 import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Intent
+import android.content.res.Configuration
 import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.Network
@@ -30,6 +31,7 @@ import android.os.Process
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.TypedValue
 import android.window.OnBackInvokedDispatcher
 import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONArray
@@ -90,6 +92,7 @@ class MainActivity : NativeActivity() {
             view.onApplyWindowInsets(insets)
         }
         window.decorView.requestApplyInsets()
+        sendFontSizes()
         contentResolver.registerContentObserver(
             Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE),
             false,
@@ -101,6 +104,18 @@ class MainActivity : NativeActivity() {
         onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
             moveTaskToBack(true)
         }
+    }
+    // The manifest keeps this Activity alive across a font size change, so read the new sizes here.
+    override fun onConfigurationChanged(config: Configuration) {
+        super.onConfigurationChanged(config)
+        sendFontSizes()
+    }
+    private fun sendFontSizes() {
+        val metrics = resources.displayMetrics
+        // The range matches FONT_SIZES in the native code.
+        event("fontSizes", (8..32).joinToString(" ") { sp ->
+            (TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp.toFloat(), metrics) / metrics.density).toString()
+        })
     }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); if (ready) consumeIntent() }
     private fun consumeIntent() {

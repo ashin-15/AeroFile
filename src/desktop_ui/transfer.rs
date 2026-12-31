@@ -84,7 +84,9 @@ impl App {
             badge(ui, icon, color);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.;
-                ui.add(egui::Label::new(bold(wording::title(transfer), 18.).color(color)).wrap());
+                let title = ui
+                    .add(egui::Label::new(bold(wording::title(transfer), 18.).color(color)).wrap());
+                announce(&title);
                 ui.add(
                     egui::Label::new(RichText::new(wording::subject(transfer)).color(MUTED)).wrap(),
                 );
@@ -99,11 +101,12 @@ impl App {
             } else {
                 transfer.done as f32 / transfer.total as f32
             };
-            ui.add(
+            let bar = ui.add(
                 egui::ProgressBar::new(fraction)
                     .desired_height(7.)
                     .fill(PRIMARY),
             );
+            crate::appearance::name_progress(&bar, fraction);
             ui.horizontal_wrapped(|ui| {
                 muted(ui, wording::bytes(transfer));
                 if let Some(left) = transfer.time_left() {
