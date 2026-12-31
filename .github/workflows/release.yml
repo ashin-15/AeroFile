@@ -93,7 +93,11 @@ jobs:
         env:
           VERSION: ${{ needs.verify-version.outputs.version }}
         run: |
-          env -u AEROFILE_RELAY cargo +stable build --locked --release --bin aerofile
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          remap_rust="--remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$rustup_home=/rustup --remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME=/build"
+          remap_c="-ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$PWD=/src -ffile-prefix-map=$HOME=/build"
+          env -u AEROFILE_RELAY RUSTFLAGS="$remap_rust" CFLAGS="$remap_c" CXXFLAGS="$remap_c" cargo +stable build --locked --release --bin aerofile
           stage="dist/aerofile-${VERSION}-linux-x86_64"
           mkdir -p "$stage/scripts" "$stage/assets/fonts"
           strip -o "$stage/aerofile" target/release/aerofile
@@ -130,6 +134,7 @@ jobs:
 
           # Verify neither binary nor notices embed the runner home path.
           if grep -aFq "$HOME" "$extracted/aerofile" "$extracted/THIRD-PARTY-NOTICES.txt"; then
+            grep -aHoE ".{0,20}${HOME}.{0,60}" "$extracted/aerofile" "$extracted/THIRD-PARTY-NOTICES.txt" | head -n 10 || true
             echo "::error::Found runner home path in Linux release artifact"
             exit 1
           fi
@@ -189,7 +194,12 @@ jobs:
           cp assets/fonts/OFL.txt android/app/src/main/assets/OFL.txt
           python3 scripts/generate-third-party-notices.py --platform android --output android/app/src/main/assets/THIRD-PARTY-NOTICES.txt
       - name: Build unsigned release APK
-        run: env -u ANDROID_NDK_HOME -u AEROFILE_RELAY ./android/build-apk.sh --release --no-daemon
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          remap_rust="--remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$rustup_home=/rustup --remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME=/build"
+          remap_c="-ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$PWD=/src -ffile-prefix-map=$HOME=/build"
+          env -u ANDROID_NDK_HOME -u AEROFILE_RELAY RUSTFLAGS="$remap_rust" CFLAGS="$remap_c" CXXFLAGS="$remap_c" CFLAGS_aarch64_linux_android="$remap_c" CXXFLAGS_aarch64_linux_android="$remap_c" ./android/build-apk.sh --release --no-daemon
       - name: Verify APK metadata, bundled notices, home paths, and 16 KB alignment
         env:
           VERSION: ${{ needs.verify-version.outputs.version }}
@@ -220,6 +230,7 @@ jobs:
           unzip -q "$apk" 'lib/arm64-v8a/*.so' 'assets/*' -d "$tmp"
 
           if grep -aRqsF "$HOME" "$tmp"; then
+            grep -aRHoE ".{0,20}${HOME}.{0,60}" "$tmp" | head -n 10 || true
             echo "::error::Found runner home path in Android release artifact"
             exit 1
           fi
