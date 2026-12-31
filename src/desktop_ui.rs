@@ -13,7 +13,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, atomic::Ordering, mpsc::Receiver},
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
@@ -84,6 +84,8 @@ enum Recipient {
 }
 
 type ConnectionResult = (EndpointAddr, bool);
+/// What a later launch added: nothing, or files, `true` when the selection was empty before.
+pub(crate) type LaterLaunch = Option<bool>;
 
 #[derive(Default)]
 struct Connect {
@@ -116,10 +118,17 @@ pub(crate) struct App {
     scale_save_failed: bool,
     drop_worker: Option<std::thread::JoinHandle<()>>,
     file_dialog: Option<std::thread::JoinHandle<()>>,
+    later_launches: Receiver<LaterLaunch>,
+    raise_until: Option<Instant>,
+    opened_files_waiting: bool,
 }
 
 impl App {
-    pub(crate) fn new(core: Arc<AppCore>, ctx: &egui::Context) -> Self {
+    pub(crate) fn new(
+        core: Arc<AppCore>,
+        ctx: &egui::Context,
+        later_launches: Receiver<LaterLaunch>,
+    ) -> Self {
         configure_style(ctx);
         let interface_scale = load_interface_scale();
         ctx.set_zoom_factor(f32::from(interface_scale) / 100.);
@@ -151,6 +160,9 @@ impl App {
             scale_save_failed: false,
             drop_worker: None,
             file_dialog: None,
+            later_launches,
+            raise_until: None,
+            opened_files_waiting: false,
         }
     }
 
@@ -186,6 +198,35 @@ impl App {
             if response.activated(ui) {
                 self.page = page;
             }
+        }
+    }
+
+    fn follow_later_launches(&mut self, ctx: &egui::Context, occupied: bool) {
+        while let Ok(added) = self.later_launches.try_recv() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            // Wayland does not let a window take focus, so also ask the desktop to point at it.
+            if ctx.input(|i| i.viewport().focused) != Some(true) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
+            self.raise_until = Some(Instant::now() + Duration::from_secs(1));
+            let Some(first) = added else {
+                continue;
+            };
+            // A changed selection goes back to be checked, never straight to Send.
+            self.step = if first { Step::Device } else { Step::Files };
+            if occupied {
+                self.opened_files_waiting = true;
+            } else {
+                self.page = Page::Send;
+            }
+        }
+        // X11 ignores a focus request until the window is restored, so repeat it briefly.
+        self.raise_until
+            .take_if(|until| *until < Instant::now() || ctx.input(|i| i.focused));
+        if self.raise_until.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
     }
 
@@ -812,12 +853,20 @@ impl eframe::App for App {
             self.drop_worker = None;
         }
         let sending = self.sending.as_ref().is_some_and(|job| !job.is_finished());
+        // Before the snapshot, so an arrival is never paired with the older selection.
+        let occupied = node.slot.available_permits() == 0
+            || sending
+            || node.view.lock().unwrap().request.is_some();
+        self.follow_later_launches(ctx, occupied);
         let state = {
             let view = node.view.lock().unwrap();
             let mut state = DesktopView::from(&*view);
             state.busy = node.slot.available_permits() == 0 || sending;
             state
         };
+        if self.page == Page::Send && !state.busy && state.request.is_none() {
+            self.opened_files_waiting = false;
+        }
         self.activity
             .take_if(|details| !details.belongs_to(&state.notice, sending));
         if !self.choosing()
@@ -938,6 +987,9 @@ impl eframe::App for App {
                                 } else {
                                     20.
                                 };
+                                if self.opened_files_waiting {
+                                    muted(ui, "The files you opened are waiting in Send.");
+                                }
                                 match page {
                                     Page::Send => self.send_page(ui, &state, &node),
                                     Page::Receive => self.receive_page(ui, &state, &node),

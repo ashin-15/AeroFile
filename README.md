@@ -69,7 +69,7 @@ AeroFile supports up to **256 files per batch**. Both devices need a batch-capab
 
 ### Linux
 
-On Linux, install a Rust toolchain, working Wayland or X11 graphics drivers, and your desktop's XDG file chooser portal. Start AeroFile with `cargo run --locked`. To open with a file preselected, append `-- /path/to/file`. Desktop drag-and-drop uses X11, including XWayland on Wayland desktops. Set `AEROFILE_NATIVE_WAYLAND=1` to use native Wayland with the file picker.
+On Linux, install a Rust toolchain, working Wayland or X11 graphics drivers, and your desktop's XDG file chooser portal. Start AeroFile with `cargo run --locked`. To open with files preselected, append `-- /path/to/file /path/to/another`. Launching AeroFile again, from the menu, a file manager or the command line, adds the files to the window that is already open and brings it forward where the desktop allows; Wayland desktops may only highlight it. Desktop drag-and-drop uses X11, including XWayland on Wayland desktops. Set `AEROFILE_NATIVE_WAYLAND=1` to use native Wayland with the file picker.
 
 #### Install or update for your user
 
@@ -110,7 +110,7 @@ Run `./android/build-apk.sh --pilot` to build `android/app/build/outputs/apk/pil
 - After an interrupted single-file transfer, send and accept the same file again to reuse verified ranges. For a batch, use **Resume** in Transfers. Pending batch data is retained for seven days.
 - Linux saves to an unused filename in a destination that supports hard links. Android saves through the system document picker.
 
-Linux listens on TCP and UDP port 41735 by default. Override it with `AEROFILE_PORT` when running a second instance. If your Linux firewall blocks incoming connections, allow this port from the other device or your trusted LAN. TCP serves manual address lookup and UDP carries the direct connection.
+Linux listens on TCP and UDP port 41735 by default. Override it with `AEROFILE_PORT` when running a second instance; it also needs its own `XDG_DATA_HOME`. If your Linux firewall blocks incoming connections, allow this port from the other device or your trusted LAN. TCP serves manual address lookup and UDP carries the direct connection.
 
 ## Private relay
 
