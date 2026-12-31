@@ -26,6 +26,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -411,6 +412,11 @@ class MainActivity : NativeActivity() {
         resolved.values.toList().forEach { nsd.unregisterServiceInfoCallback(it) }
         if(watching) net.unregisterNetworkCallback(network)
         sources.shutdown()
+        // Some changes, such as new wallpaper colors, recreate the Activity whatever the manifest
+        // declares. winit allows one event loop per process and never ends it, so super.onDestroy()
+        // would wait for it forever. End the process instead: stateNotNeeded in the manifest makes
+        // Android reopen the screen in a new one rather than drop it.
+        if (isChangingConfigurations) Process.killProcess(Process.myPid())
         super.onDestroy()
     }
 }
