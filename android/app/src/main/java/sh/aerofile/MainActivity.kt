@@ -94,7 +94,8 @@ class MainActivity : NativeActivity() {
     }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); if (ready) consumeIntent() }
     private fun consumeIntent() {
-        val shared = intent
+        val shared = intent.getParcelableExtra(ShareActivity.SHARED, Intent::class.java) ?: return
+        intent.removeExtra(ShareActivity.SHARED)
         when (shared.action) {
             Intent.ACTION_SEND -> {
                 val stream = shared.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
@@ -105,9 +106,6 @@ class MainActivity : NativeActivity() {
                 val streams = shared.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 stage(streams.orEmpty().ifEmpty { selectionUris(shared) })
             }
-        }
-        if (shared.action == Intent.ACTION_SEND || shared.action == Intent.ACTION_SEND_MULTIPLE) {
-            shared.action = null
         }
     }
 
