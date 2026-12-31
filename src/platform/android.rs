@@ -19,6 +19,10 @@ use std::{
 static ACTIVITY: Mutex<Option<(JavaVM, GlobalRef)>> = Mutex::new(None);
 static SAFE_INSETS: Mutex<[u32; 4]> = Mutex::new([0; 4]);
 static ANIMATIONS: AtomicBool = AtomicBool::new(false);
+const SMALLEST_SP: usize = 8;
+/// Android's size in dp for each whole sp from `SMALLEST_SP` up, at the user's font size. A table
+/// because Android 14 enlarges small text more than large text.
+static FONT_SIZES: Mutex<[f32; 25]> = Mutex::new([0.; 25]);
 static CORE: OnceLock<Arc<AppCore>> = OnceLock::new();
 static NODE: OnceLock<Arc<Engine>> = OnceLock::new();
 pub fn activity(app: &AndroidApp) {
@@ -74,6 +78,18 @@ pub fn safe_insets() -> [u32; 4] {
 }
 pub fn animations_enabled() -> bool {
     ANIMATIONS.load(Ordering::Relaxed)
+}
+pub fn sp(size: f32) -> f32 {
+    let sizes = FONT_SIZES.lock().unwrap();
+    let index = (size.round() as usize)
+        .saturating_sub(SMALLEST_SP)
+        .min(sizes.len() - 1);
+    let dp = sizes[index];
+    if dp > 0. {
+        size * dp / (index + SMALLEST_SP) as f32
+    } else {
+        size
+    }
 }
 pub fn device_name() -> Option<String> {
     call("deviceName", "")
@@ -193,6 +209,13 @@ pub extern "system" fn Java_sh_aerofile_MainActivity_event(
             (values.next(), values.next(), values.next(), values.next())
         {
             *SAFE_INSETS.lock().unwrap() = [left, top, right, bottom];
+        }
+        return;
+    }
+    if kind == "fontSizes" {
+        let mut sizes = FONT_SIZES.lock().unwrap();
+        for (size, dp) in sizes.iter_mut().zip(value.split_whitespace()) {
+            *size = dp.parse().unwrap_or_default();
         }
         return;
     }

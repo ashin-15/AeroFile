@@ -1,6 +1,6 @@
 use crate::{
     AppCore,
-    appearance::{paint_logo, size_label},
+    appearance::{checkbox, name, name_progress, name_selected, paint_logo, size_label},
     engine::{
         Device, Direction, Failure, Job, Offer, Peer, Phase, Remembered, SelectedFile, Target,
         Transfer, invitation, invite, resolve_named,
@@ -160,9 +160,6 @@ impl App {
             s.spacing.item_spacing = egui::vec2(10., 10.);
             s.spacing.interact_size.y = 48.;
             s.spacing.button_padding = egui::vec2(12., 7.);
-            for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
-                s.text_styles.insert(style, egui::FontId::monospace(15.));
-            }
         });
         Self {
             core,
@@ -191,6 +188,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let node = self.core.node.clone();
         ctx.request_repaint_after(IDLE_POLL);
+        follow_font_size(ctx);
         let (peers, files, ad, request, pairing, selecting_destination, transfer) = {
             let mut v = node.view.lock().unwrap();
             if let Some(link) = v.pasted.take() {
@@ -273,16 +271,18 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.;
-                ui.columns(Tab::ALL.len(), |columns| {
-                    for (tab, ui) in Tab::ALL.into_iter().zip(columns) {
-                        let selected = self.tab == tab;
-                        if nav_button(ui, tab, selected, tab == Tab::Receive && incoming).clicked()
-                        {
-                            self.tab = tab;
-                            self.connect_from_send = false;
+                for row in Tab::ALL.chunks(nav_columns(ui)) {
+                    ui.columns(row.len(), |columns| {
+                        for (&tab, ui) in row.iter().zip(columns) {
+                            let selected = self.tab == tab;
+                            let pending = tab == Tab::Receive && incoming;
+                            if nav_button(ui, tab, selected, pending).clicked() {
+                                self.tab = tab;
+                                self.connect_from_send = false;
+                            }
                         }
-                    }
-                });
+                    });
+                }
                 ui.add_space(bottom);
             });
         if self.tab == Tab::Send && !files.is_empty() {
@@ -360,10 +360,14 @@ impl eframe::App for App {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if self.tab == Tab::Connect && self.connect_from_send {
-                                let back = egui::Button::new(RichText::new("\u{f060}").size(18.))
-                                    .min_size(egui::vec2(48., 48.))
-                                    .frame(false);
-                                if ui.add(back).on_hover_text("Back to Send").clicked() {
+                                let back = egui::Button::new(
+                                    RichText::new("\u{f060}").size(platform::sp(18.)),
+                                )
+                                .min_size(egui::vec2(48., 48.))
+                                .frame(false);
+                                let back = ui.add(back);
+                                name(&back, egui::WidgetType::Button, "Back to Send");
+                                if back.on_hover_text("Back to Send").clicked() {
                                     self.tab = Tab::Send;
                                     self.connect_from_send = false;
                                 }
@@ -410,12 +414,18 @@ impl App {
                 );
                 for file in files {
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Remove").clicked() {
+                        let file_name = file.path.file_name().unwrap_or_default().to_string_lossy();
+                        let remove = ui.button("Remove");
+                        name(
+                            &remove,
+                            egui::WidgetType::Button,
+                            &format!("Remove {file_name}"),
+                        );
+                        if remove.clicked() {
                             node.view.lock().unwrap().remove_file(&file.path);
                         }
-                        let name = file.path.file_name().unwrap_or_default().to_string_lossy();
-                        ui.add(egui::Label::new(bold(name.as_ref(), 16.)).truncate())
-                            .on_hover_text(name);
+                        ui.add(egui::Label::new(bold(file_name.as_ref(), 16.)).truncate())
+                            .on_hover_text(file_name);
                     });
                 }
             });
@@ -583,7 +593,7 @@ impl App {
                 ui.colored_label(GREEN, "Remembered device");
             } else {
                 comparison(ui, wording::compare_prompt(true), &code);
-                ui.checkbox(&mut self.remember, "Codes match, remember it");
+                checkbox(ui, &mut self.remember, "Codes match, remember it");
             }
             ui.columns(2, |columns| {
                 let decline = columns[0]
@@ -732,10 +742,11 @@ impl App {
             Tone::Attention => (AMBER, "\u{f071}  "),
             Tone::Active => (CYAN, ""),
         };
-        ui.add(
+        let title = ui.add(
             egui::Label::new(bold(format!("{icon}{}", wording::title(transfer)), 18.).color(color))
                 .wrap(),
         );
+        name(&title, egui::WidgetType::Label, &wording::title(transfer));
         ui.add(egui::Label::new(bold(wording::subject(transfer), 16.)).wrap());
         if matches!(
             transfer.phase,
@@ -746,11 +757,12 @@ impl App {
             } else {
                 transfer.done as f32 / transfer.total as f32
             };
-            ui.add(
+            let bar = ui.add(
                 egui::ProgressBar::new(fraction)
                     .fill(BLUE)
                     .desired_height(8.),
             );
+            name_progress(&bar, fraction);
             secondary(ui, wording::bytes(transfer));
             if let Some(left) = transfer.time_left() {
                 secondary(ui, wording::time_left(left));
@@ -832,13 +844,15 @@ impl App {
             } else {
                 RichText::new(&self.draft).color(TEXT)
             };
-            if ui
-                .add_sized(
-                    [ui.available_width(), 48.],
-                    egui::Button::new(address).fill(CHROME).truncate(),
-                )
-                .clicked()
-            {
+            let button = egui::Button::new(address).fill(CHROME);
+            // A pasted invitation is too long to show whole, but the placeholder must stay readable
+            // at large font sizes.
+            let button = if self.draft.is_empty() {
+                button.wrap()
+            } else {
+                button.truncate()
+            };
+            if ui.add_sized([ui.available_width(), 48.], button).clicked() {
                 platform::edit_target(&node, &self.draft);
             }
             let resolving = self.resolving.is_some();
@@ -913,12 +927,47 @@ impl App {
     }
 }
 
+fn follow_font_size(ctx: &egui::Context) {
+    let body = egui::FontId::monospace(platform::sp(15.));
+    if ctx.style().text_styles.get(&egui::TextStyle::Body) != Some(&body) {
+        ctx.style_mut(|style| {
+            for text_style in [egui::TextStyle::Body, egui::TextStyle::Button] {
+                style.text_styles.insert(text_style, body.clone());
+            }
+        });
+    }
+}
+
 fn bold(label: impl Into<String>, size: f32) -> RichText {
-    RichText::new(label).font(egui::FontId::new(size, egui::FontFamily::Name(BOLD.into())))
+    RichText::new(label).font(egui::FontId::new(
+        platform::sp(size),
+        egui::FontFamily::Name(BOLD.into()),
+    ))
 }
 
 fn secondary(ui: &mut egui::Ui, label: impl Into<String>) {
-    ui.label(RichText::new(label).color(MUTED).size(13.));
+    ui.label(RichText::new(label).color(MUTED).size(platform::sp(13.)));
+}
+
+fn nav_columns(ui: &egui::Ui) -> usize {
+    let font = egui::FontId::monospace(platform::sp(12.));
+    let widest = ui.fonts(|fonts| {
+        Tab::ALL
+            .into_iter()
+            .map(|tab| {
+                fonts
+                    .layout_no_wrap(tab.label().into(), font.clone(), TEXT)
+                    .size()
+                    .x
+            })
+            .fold(0., f32::max)
+    });
+    let spacing = ui.spacing().item_spacing.x;
+    if (widest + spacing) * Tab::ALL.len() as f32 <= ui.available_width() {
+        Tab::ALL.len()
+    } else {
+        2
+    }
 }
 
 fn comparison(ui: &mut egui::Ui, prompt: &str, code: &str) {
@@ -944,28 +993,23 @@ fn nav_button(ui: &mut egui::Ui, tab: Tab, selected: bool, pending: bool) -> egu
     if selected {
         button = button.fill(BLUE).stroke(egui::Stroke::NONE);
     }
-    let response = ui.add_sized([width, 52.], button);
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            selected,
-            tab.label(),
-        )
-    });
+    let (icon_size, label_size) = (platform::sp(18.), platform::sp(12.));
+    let height = (icon_size + label_size + 22.).max(52.);
+    let response = ui.add_sized([width, height], button);
+    name_selected(&response, selected, tab.label());
     let center = response.rect.center();
     ui.painter().text(
-        center - egui::vec2(0., 9.),
+        center - egui::vec2(0., label_size * 0.75),
         egui::Align2::CENTER_CENTER,
         tab.icon(),
-        egui::FontId::monospace(18.),
+        egui::FontId::monospace(icon_size),
         color,
     );
     ui.painter().text(
-        center + egui::vec2(0., 11.),
+        center + egui::vec2(0., icon_size * 0.6),
         egui::Align2::CENTER_CENTER,
         tab.label(),
-        egui::FontId::monospace(12.),
+        egui::FontId::monospace(label_size),
         color,
     );
     if pending {
@@ -1045,7 +1089,7 @@ fn receive_switch(ui: &mut egui::Ui, on: bool) -> egui::Response {
         rect.left_center(),
         egui::Align2::LEFT_CENTER,
         "Discoverable",
-        egui::FontId::monospace(15.),
+        egui::FontId::monospace(platform::sp(15.)),
         TEXT,
     );
     let target = on ^ response.clicked();
@@ -1078,8 +1122,9 @@ fn show_qr(ui: &mut egui::Ui, qr: &qrcode::QrCode) {
         return;
     }
     let scale = module_pixels / pixels_per_point;
-    let (rect, _) =
+    let (rect, image) =
         ui.allocate_exact_size(egui::Vec2::splat(side as f32 * scale), egui::Sense::hover());
+    name(&image, egui::WidgetType::Image, "Invitation QR code");
     let origin = (rect.min.to_vec2() * pixels_per_point).round() / pixels_per_point;
     let rect = egui::Rect::from_min_size(origin.to_pos2(), rect.size());
     let p = ui.painter();

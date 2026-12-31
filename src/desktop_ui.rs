@@ -1,6 +1,6 @@
 use crate::{
     AppCore,
-    appearance::{paint_logo, size_label},
+    appearance::{checkbox, name, name_selected, paint_logo, size_label},
     engine::{
         Device, Engine, Job, Remembered, SelectedFile, Target, Transfer, View, invitation,
         resolve_named,
@@ -216,6 +216,7 @@ impl App {
                 Button::selectable(selected, (label, egui::Atom::grow()))
             };
             let response = ui.add_sized([width, if compact { 52. } else { 42. }], button);
+            name_selected(&response, selected, page.title());
             if compact && selected {
                 ui.painter().hline(
                     response.rect.x_range(),
@@ -339,9 +340,14 @@ impl App {
                         self.step = Step::Files;
                     }
                 });
-                ui.add(
+                let to = ui.add(
                     egui::Label::new(bold(format!("\u{f0c1}  To  {}", self.selected_name), 14.))
                         .wrap(),
+                );
+                name(
+                    &to,
+                    egui::WidgetType::Label,
+                    &format!("To {}", self.selected_name),
                 );
                 let available = self.available(state);
                 if !available {
@@ -369,6 +375,15 @@ impl App {
                             ui.add_enabled(ready, button)
                         })
                         .inner;
+                    name(
+                        &send,
+                        egui::WidgetType::Button,
+                        &format!(
+                            "Send {} to {}",
+                            count(state.files.len()),
+                            self.selected_name
+                        ),
+                    );
                     if send.activated(ui) {
                         self.send(state, node);
                     }
@@ -496,7 +511,7 @@ impl App {
     fn receive_page(&mut self, ui: &mut egui::Ui, state: &DesktopView, node: &Arc<Engine>) {
         if let Some((from, code)) = &state.pairing {
             card(ui, ui.available_width(), PANEL, BORDER, |ui| {
-                heading(ui, &wording::pairing_title(from));
+                announce(&heading(ui, &wording::pairing_title(from)));
                 ui.separator();
                 comparison(ui, wording::compare_prompt(from.new), code);
                 muted(ui, wording::PAIRING_WAIT);
@@ -513,10 +528,10 @@ impl App {
         }
         if let Some(request) = &state.request {
             card(ui, ui.available_width(), PANEL, BORDER, |ui| {
-                heading(
+                announce(&heading(
                     ui,
                     &wording::request_title(&request.from, request.files.len().max(1)),
-                );
+                ));
                 if request.files.is_empty() {
                     file_row(ui, &request.name, request.size, false);
                 } else {
@@ -533,7 +548,7 @@ impl App {
                     ui.colored_label(GREEN, "Remembered device");
                 } else {
                     comparison(ui, wording::compare_prompt(true), &request.code);
-                    ui.checkbox(&mut self.remember_sender, "Codes match, remember it")
+                    checkbox(ui, &mut self.remember_sender, "Codes match, remember it")
                         .activated(ui);
                 }
                 if let Some(error) = &self.trust_error {
@@ -927,6 +942,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let node = self.core.node.clone();
         ctx.request_repaint_after(Duration::from_millis(200));
+        // Otherwise a screen reader calls the window just "frame".
+        ctx.accesskit_node_builder(egui::accesskit_root_id(), |root| root.set_label("AeroFile"));
         if self
             .file_dialog
             .as_ref()
@@ -1304,8 +1321,8 @@ fn bold(label: impl Into<String>, size: f32) -> RichText {
     RichText::new(label).font(FontId::new(size, bold_family()))
 }
 
-fn heading(ui: &mut egui::Ui, label: &str) {
-    ui.heading(bold(label, 18.));
+fn heading(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.heading(bold(label, 18.))
 }
 
 fn muted(ui: &mut egui::Ui, label: impl Into<String>) {

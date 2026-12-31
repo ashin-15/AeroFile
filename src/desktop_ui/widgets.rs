@@ -43,9 +43,16 @@ pub(super) fn property(ui: &mut Ui, label: &str, value: &str) {
         }
     });
 }
+/// Asks a screen reader to read this when it appears or changes. Tab never reaches plain text, so
+/// a result or a code to compare would otherwise go unheard.
+pub(super) fn announce(response: &Response) {
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        node.set_live(egui::accesskit::Live::Polite)
+    });
+}
 pub(super) fn comparison(ui: &mut Ui, prompt: &str, code: &str) {
     muted(ui, prompt);
-    ui.label(bold(wording::code(code), 24.).color(FOCUS));
+    announce(&ui.label(bold(wording::code(code), 24.).color(FOCUS)));
 }
 pub(super) fn count(n: usize) -> String {
     format!("{n} file{}", if n == 1 { "" } else { "s" })
@@ -56,13 +63,19 @@ pub(super) fn summary(files: &[SelectedFile]) -> String {
 }
 pub(super) fn steps(ui: &mut Ui, step: Step) {
     let compact = compact_window(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::hover());
+    let (r, progress) = ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::hover());
     let current = step as usize;
+    let titles = ["Files", "Device", "Review"];
+    name(
+        &progress,
+        egui::WidgetType::Label,
+        &format!("Step {} of 3: {}", current + 1, titles[current]),
+    );
     let space = (r.width() - if compact { 218. } else { 242. }) / 2.;
     let mut x = r.left();
     let y = r.center().y;
     let p = ui.painter();
-    for (i, label) in ["Files", "Device", "Review"].iter().enumerate() {
+    for (i, label) in titles.iter().enumerate() {
         let active = i == current;
         let done = i < current;
         let color = if active { FOCUS } else { MUTED };
@@ -136,8 +149,8 @@ pub(super) fn badge(ui: &mut Ui, icon: &str, color: Color32) {
         color,
     );
 }
-pub(super) fn device_row(ui: &mut Ui, name: &str, selected: bool) -> Response {
-    let label = bold(format!("\u{f0c1}  {name}"), 13.).color(if selected { FOCUS } else { TEXT });
+pub(super) fn device_row(ui: &mut Ui, device: &str, selected: bool) -> Response {
+    let label = bold(format!("\u{f0c1}  {device}"), 13.).color(if selected { FOCUS } else { TEXT });
     let button = Button::new((
         label,
         egui::Atom::grow(),
@@ -146,8 +159,9 @@ pub(super) fn device_row(ui: &mut Ui, name: &str, selected: bool) -> Response {
     .fill(if selected { SELECTED } else { PANEL })
     .stroke(Stroke::new(1.0_f32, if selected { FOCUS } else { BORDER }))
     .wrap();
-    ui.add_sized([ui.available_width(), 54.], button)
-        .on_hover_text(name)
+    let response = ui.add_sized([ui.available_width(), 54.], button);
+    name_selected(&response, selected, device);
+    response.on_hover_text(device)
 }
 pub(super) fn files<'a>(
     ui: &mut Ui,
@@ -210,14 +224,17 @@ fn local_file_row(ui: &mut Ui, name: &str, size: u64, editable: bool, path: Opti
             },
         );
         ui.label(RichText::new(size_label(size)).color(MUTED).size(12.));
-        editable
-            && ui
-                .add(Button::new(RichText::new("×").size(17.).color(MUTED)).frame(false))
+        editable && {
+            let remove =
+                ui.add(Button::new(RichText::new("×").size(17.).color(MUTED)).frame(false));
+            crate::appearance::name(&remove, egui::WidgetType::Button, &format!("Remove {name}"));
+            remove
                 .on_hover_text(format!(
                     "Remove {}",
                     path.unwrap_or_else(|| Path::new(name)).display()
                 ))
                 .activated(ui)
+        }
     })
     .inner
 }
@@ -321,6 +338,42 @@ fn postcard(p: &egui::Painter, center: Pos2) {
                 a + vec2(if i == 2 { 13. } else { 22. }, if i == 2 { 2. } else { 4. }),
             ],
             Stroke::new(1.8_f32, PRIMARY),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Approved accessibility work: painted and icon-only controls are announced by name.
+    #[test]
+    fn approved_painted_controls_have_spoken_names() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        configure_style(&ctx);
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                steps(ui, Step::Device);
+                device_row(ui, "Pixel 9", true);
+                file_row(ui, "report.pdf", 2048, true);
+            });
+        });
+        let update = output.platform_output.accesskit_update.expect("tree");
+        let names: Vec<_> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or_else(|| node.value()))
+            .collect();
+        for expected in ["Step 2 of 3: Device", "Pixel 9", "Remove report.pdf"] {
+            assert!(names.contains(&expected), "{expected} not in {names:?}");
+        }
+        // Icon glyphs sit in Unicode's private use area, which a screen reader cannot pronounce.
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.chars().any(|c| ('\u{e000}'..='\u{f8ff}').contains(&c))),
+            "{names:?}"
         );
     }
 }

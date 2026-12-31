@@ -65,6 +65,8 @@ AeroFile supports up to **256 files per batch**. Both devices need a batch-capab
 3. Choose a device. On Linux, check **Review** and press **Send** with the file count and recipient. **Back** changes the device; **Edit files** adds or removes files. The recipient approves the batch once and chooses one folder. On Android, choose a writable on-device folder, such as a subfolder under Documents.
 4. Check **Transfers** for confirmation. On Linux, wait for **Saved and verified** even if the byte counter reaches 100%. Either side can stop a transfer at any point with **Stop sending** or **Stop receiving**. Once the recipient has saved and verified the files, they leave your selection, so the next send holds only what you add after. A transfer that stops or is declined keeps them selected. If a batch is stopped or interrupted, enable receiving on the recipient again and select **Resume** on the sender.
 
+On Android, AeroFile follows the system font size. TalkBack cannot read the app yet. On Linux, AeroFile names its controls for screen readers, but Orca reads only status changes and the comparison code, not buttons.
+
 ## Build and run
 
 ### Linux
