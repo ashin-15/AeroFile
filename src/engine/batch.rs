@@ -84,26 +84,36 @@ pub(super) fn linked(path: &Path) -> bool {
 
 pub(super) fn linked_store(dir: &Path) -> bool {
     linked(dir)
-        || ["data", "temp", "blobs.db"]
+        || ["data", "temp", "blobs.db", "last-attempt"]
             .iter()
             .any(|name| linked(&dir.join(name)))
 }
 
 /// Every file a transfer was saved to. A person can save into any writable folder, private
 /// storage included, so cleanup never removes one of these.
-pub(super) fn recorded(db: &Database) -> Result<HashSet<PathBuf>> {
+pub(super) fn recorded(db: &Database) -> Result<Vec<PathBuf>> {
     let mut query = db.prepare("SELECT path FROM receipts")?;
     let paths = query
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(paths
-        .iter()
-        .filter_map(|path| std::fs::canonicalize(path).ok())
-        .collect())
+        .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(paths)
 }
 
-fn remove_private(path: &Path, saved: &HashSet<PathBuf>) -> std::io::Result<()> {
-    if std::fs::canonicalize(path).is_ok_and(|path| saved.contains(&path)) {
+/// Only a receipt with the same file name is looked up on disk. The rest of the history can
+/// point at slow or unreachable places.
+fn is_recorded(path: &Path, saved: &[PathBuf]) -> bool {
+    let mut same_name = saved
+        .iter()
+        .filter(|saved| saved.file_name() == path.file_name())
+        .peekable();
+    same_name.peek().is_some()
+        && std::fs::canonicalize(path).is_ok_and(|path| {
+            same_name.any(|saved| std::fs::canonicalize(saved).is_ok_and(|saved| saved == path))
+        })
+}
+
+fn remove_private(path: &Path, saved: &[PathBuf]) -> std::io::Result<()> {
+    if is_recorded(path, saved) {
         return Ok(());
     }
     match std::fs::remove_file(path) {
@@ -114,7 +124,7 @@ fn remove_private(path: &Path, saved: &HashSet<PathBuf>) -> std::io::Result<()> 
 
 /// Removes the files the blob store in `dir` keeps for `hashes`, then each folder nothing else
 /// is in. Never recursive: whatever the store did not write stays.
-fn remove_store(dir: &Path, hashes: &[Hash], saved: &HashSet<PathBuf>) -> std::io::Result<()> {
+fn remove_store(dir: &Path, hashes: &[Hash], saved: &[PathBuf]) -> std::io::Result<()> {
     if linked_store(dir) {
         return Err(std::io::Error::other("Not removing a linked store"));
     }
@@ -132,7 +142,7 @@ fn remove_store(dir: &Path, hashes: &[Hash], saved: &HashSet<PathBuf>) -> std::i
 }
 
 /// A single receive's store is named by the only hash it holds. Anything else is not ours.
-pub(super) fn remove_single(dir: &Path, saved: &HashSet<PathBuf>) -> std::io::Result<()> {
+pub(super) fn remove_single(dir: &Path, saved: &[PathBuf]) -> std::io::Result<()> {
     let name = dir.file_name().and_then(|name| name.to_str());
     let Some(hash) = name.and_then(|name| {
         name.parse::<Hash>()
@@ -149,7 +159,7 @@ pub(super) fn remove_single(dir: &Path, saved: &HashSet<PathBuf>) -> std::io::Re
 }
 
 /// The store earlier versions shared between single receives. It lists what it holds.
-pub(super) async fn remove_shared_store(dir: &Path, saved: &HashSet<PathBuf>) -> Result<()> {
+pub(super) async fn remove_shared_store(dir: &Path, saved: &[PathBuf]) -> Result<()> {
     ensure!(!linked_store(dir), "Not removing a linked store");
     let hashes = if dir.join("blobs.db").is_file() {
         let store = FsStore::load(dir).await?;
@@ -465,7 +475,6 @@ impl Engine {
         if linked(&self.root.join(name)) {
             return Ok(());
         }
-        let saved = recorded(&self.db.lock().unwrap())?;
         let dirs = match std::fs::read_dir(self.root.join(name)) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -498,6 +507,8 @@ impl Engine {
                     }
                 }
                 let _ = if name == SINGLE_CACHE {
+                    // Its own statement, so the database is unlocked before any file is touched.
+                    let saved = recorded(&self.db.lock().unwrap())?;
                     remove_single(&entry.path(), &saved)
                 } else {
                     std::fs::remove_dir_all(entry.path())
@@ -754,6 +765,10 @@ impl Engine {
             .root
             .join("incoming-batches")
             .join(format!("{peer_text}-{}", manifest.id));
+        ensure!(
+            !linked_store(&cache) && !linked(&self.root.join("incoming-batches")),
+            "AeroFile's private storage is linked elsewhere"
+        );
         let incoming = FsStore::load(&cache).await?;
         tokio::fs::write(cache.join("last-attempt"), now().to_string()).await?;
         let mut saved = 0;
@@ -1242,7 +1257,7 @@ mod tests {
         drop(receiver);
 
         let sender = endpoint(sender_root).await?;
-        let receiver = endpoint(receiver_root).await?;
+        let receiver = endpoint(receiver_root.clone()).await?;
         assert_eq!(receiver.ep.id(), receiver_id);
         receiver.receiving.store(true, Ordering::Release);
         let address = format!("127.0.0.1:{}", receiver.port).parse()?;
@@ -1253,6 +1268,25 @@ mod tests {
                 addr: EndpointAddr::new(receiver_id).with_ip_addr(address),
             },
         );
+        // A linked marker would have the receiver overwrite whatever it points at.
+        let cache = receiver_root
+            .join("incoming-batches")
+            .join(format!("{peer}-{id}"));
+        let outside = root.path().join("outside");
+        std::fs::write(&outside, b"not ours")?;
+        std::fs::create_dir_all(&cache)?;
+        std::os::unix::fs::symlink(&outside, cache.join("last-attempt"))?;
+        let refused = timeout(Duration::from_secs(20), sender.resume_batch(id.clone())).await?;
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read(&outside)?, b"not ours");
+        std::fs::remove_file(cache.join("last-attempt"))?;
+        timeout(Duration::from_secs(10), async {
+            while receiver.slot.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
         timeout(Duration::from_secs(20), sender.resume_batch(id)).await??;
         use std::os::unix::fs::MetadataExt;
         assert_eq!(original.ino(), std::fs::metadata(first_target)?.ino());
@@ -1468,6 +1502,18 @@ mod tests {
         for (path, content) in kept.iter().zip(contents) {
             assert_eq!(std::fs::read(path)?, content, "{}", path.display());
         }
+
+        // A store whose marker is a link: writing it would create the file it points at.
+        let other_source = root.path().join("other-source");
+        std::fs::write(&other_source, b"another file")?;
+        let marked = singles.join(Hash::new(b"another file").to_hex());
+        let absent = outside.join("absent");
+        std::fs::create_dir_all(&marked)?;
+        std::os::unix::fs::symlink(&absent, marked.join("last-attempt"))?;
+        let refused = send_one(&sender, &receiver, &other_source, &target, None).await;
+        assert_eq!(refused?.0, None);
+        assert!(!absent.exists());
+        assert!(!target.exists());
         tokio::join!(sender.ep.close(), receiver.ep.close());
 
         // The whole folder of single stores is a link.

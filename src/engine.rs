@@ -470,7 +470,8 @@ impl Engine {
         // The receipt is recorded, so nothing reads this copy again. It must not fail a saved
         // transfer: whatever cannot be removed now is left to expiry.
         let _ = shutdown;
-        if let Ok(saved) = batch::recorded(&self.db.lock().unwrap()) {
+        let saved = batch::recorded(&self.db.lock().unwrap());
+        if let Ok(saved) = saved {
             let _ = batch::remove_single(&cache, &saved);
         }
         reply.write_all(b"saved").await?;
