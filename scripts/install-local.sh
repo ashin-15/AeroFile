@@ -46,7 +46,7 @@ cat > "$stage/aerofile.desktop" <<DESKTOP
 Type=Application
 Name=AeroFile
 Comment=Transfer files between nearby devices
-Exec="$quoted_binary" %f
+Exec="$quoted_binary" %F
 Icon=aerofile
 Terminal=false
 Categories=Network;FileTransfer;

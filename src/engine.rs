@@ -130,6 +130,17 @@ pub async fn resolve(input: &str) -> Result<EndpointAddr> {
     ensure!(!addr.is_empty(), "Invitation has no route");
     Ok(addr)
 }
+pub fn configured_port() -> Result<u16> {
+    Ok(std::env::var("AEROFILE_PORT")
+        .ok()
+        .map(|value| value.parse().context("Invalid AEROFILE_PORT"))
+        .transpose()?
+        .unwrap_or(if cfg!(target_os = "android") {
+            0
+        } else {
+            41735
+        }))
+}
 fn code(connection: &Connection) -> Result<String> {
     let mut bytes = [0; 5];
     connection
@@ -146,16 +157,7 @@ impl Engine {
             Some(s) => RelayMode::custom([s.parse()?]),
             None => RelayMode::Disabled,
         };
-        let port = std::env::var("AEROFILE_PORT")
-            .ok()
-            .map(|value| value.parse().context("Invalid AEROFILE_PORT"))
-            .transpose()?
-            .unwrap_or(if cfg!(target_os = "android") {
-                0
-            } else {
-                41735
-            });
-        Self::start_configured(root, view, mode, Some(port)).await
+        Self::start_configured(root, view, mode, Some(configured_port()?)).await
     }
     async fn start_configured(
         root: PathBuf,
