@@ -216,9 +216,13 @@ The rail uses left-aligned labels in vertically arranged controls (42 pt tall). 
 
 Enter invitation opens the centered modal from the Device step. The modal uses the standard panel material and 18 pt padding. Its content width is capped at 352 pt and constrained by the window width minus 86 pt. A single-line field takes an address or invitation and receives focus on opening and after a failed check. Use device and Cancel sit below the field. A pending check changes Use device to Checking… and an error appears below the field. Cancelling returns focus to Enter invitation. Choosing a valid device advances to Review without sending.
 
+### Remembered devices
+
+Linux Settings lists every remembered device with a Forget button; the Device step lists those it can send to. Android lists them all in the collapsed Remembered devices group on Send, each with Forget. A claimed name that nothing has confirmed ends in "(new)". Devices that share a name also show a short piece of their ID. Long names wrap.
+
 ### Invitation and transfer status
 
-Receive centers the receiving switch when off and shows discovery status and the invitation when on. A pending request replaces these controls until the recipient chooses Accept and save or Decline. The invitation pairs a real QR with a copy button and available addresses. Copy feedback changes the button text for two seconds.
+Receive centers the receiving switch when off and shows discovery status and the invitation when on. A pending request replaces these controls until the recipient chooses Accept and save or Decline. Its heading names the sender and the file count; below the files and total, a new device shows the code, grouped in fours, and a checkbox to remember it. While the sender of an unconfirmed device is still comparing codes, the card shows only the name, the code and Decline. The invitation pairs a real QR with a copy button and available addresses. Copy feedback changes the button text for two seconds.
 
 Transfer activity shows the current state first, then a blue progress bar with bytes and percentage when available. Active phases use cyan, confirmed saves use green, and interrupted or declined transfers use amber. The title names the other device, and the line under it names the file or the file count. Time left appears only after a few seconds of measured speed. An active transfer offers Stop; an ended one offers the next step: Resume or Try again, Send more files, Choose another device, or Back to Send. An unreachable device lists numbered things to check. Reaching 100% alone does not show success. Validation and open errors use rose. A verified received file can be reopened below the current activity.
 

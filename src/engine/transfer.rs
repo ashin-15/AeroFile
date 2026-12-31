@@ -81,6 +81,8 @@ pub enum Job {
     Send {
         target: Target,
         device: String,
+        /// The name to remember the recipient by, when one is known.
+        name: Option<String>,
         paths: Vec<PathBuf>,
         verify: bool,
     },
@@ -217,6 +219,15 @@ pub(super) fn short_id(id: EndpointId) -> String {
     format!("Device {}", &id.to_string()[..12])
 }
 
+fn is_stop(reason: &ConnectionError) -> bool {
+    matches!(reason, ConnectionError::ApplicationClosed(close)
+        if close.error_code == VarInt::from_u32(STOPPED))
+}
+
+pub(super) fn stopped_by_peer(conn: &Connection) -> bool {
+    conn.close_reason().is_some_and(|reason| is_stop(&reason))
+}
+
 impl Engine {
     pub(super) fn update(&self, change: impl FnOnce(&mut Transfer)) {
         if let Some(transfer) = &mut self.view.lock().unwrap().transfer
@@ -302,11 +313,7 @@ impl Engine {
                 (Some(Stop::User), _) => Phase::Stopped,
                 (Some(Stop::System), _) => Phase::Failed(Failure::SystemStopped),
                 _ => match close {
-                    Some(ConnectionError::ApplicationClosed(close))
-                        if close.error_code == VarInt::from_u32(STOPPED) =>
-                    {
-                        Phase::Failed(Failure::PeerStopped)
-                    }
+                    Some(reason) if is_stop(&reason) => Phase::Failed(Failure::PeerStopped),
                     _ => match (&transfer.phase, result) {
                         (Phase::Connecting, Err(_)) => Phase::Failed(Failure::Unreachable),
                         (Phase::Comparing, Err(_)) => Phase::Failed(Failure::Unverified),
@@ -466,17 +473,17 @@ pub(super) fn file_name(path: &Path) -> String {
 }
 
 #[cfg(all(test, not(target_os = "android")))]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    struct Pair {
-        dir: tempfile::TempDir,
-        sender: Arc<Engine>,
-        receiver: Arc<Engine>,
+    pub(in crate::engine) struct Pair {
+        pub dir: tempfile::TempDir,
+        pub sender: Arc<Engine>,
+        pub receiver: Arc<Engine>,
     }
 
     impl Pair {
-        async fn new() -> Result<Self> {
+        pub async fn new() -> Result<Self> {
             let dir = tempfile::tempdir()?;
             let start = |name: &str| {
                 Engine::start_configured(
@@ -496,13 +503,13 @@ mod tests {
             })
         }
 
-        fn address(&self) -> Result<EndpointAddr> {
+        pub fn address(&self) -> Result<EndpointAddr> {
             Ok(EndpointAddr::new(self.receiver.ep.id())
                 .with_ip_addr(format!("127.0.0.1:{}", self.receiver.port).parse()?))
         }
 
         /// Writes a file spanning several transfer windows and selects it on the sender.
-        fn select(&self, name: &str) -> PathBuf {
+        pub fn select(&self, name: &str) -> PathBuf {
             let path = self.dir.path().join(name);
             std::fs::write(&path, name.repeat(600_000)).unwrap();
             let path = path.canonicalize().unwrap();
@@ -521,10 +528,11 @@ mod tests {
             path
         }
 
-        fn send(&self, paths: &[PathBuf], verify: bool) -> Result<()> {
+        pub fn send(&self, paths: &[PathBuf], verify: bool) -> Result<()> {
             let job = Job::Send {
                 target: Target::Address(self.address()?),
                 device: "Studio".into(),
+                name: None,
                 paths: paths.to_vec(),
                 verify,
             };
@@ -533,7 +541,7 @@ mod tests {
         }
 
         /// Both engines have released the last transfer.
-        async fn idle(&self) {
+        pub async fn idle(&self) {
             timeout(Duration::from_secs(10), async {
                 while self.sender.slot.available_permits() == 0
                     || self.receiver.slot.available_permits() == 0
@@ -545,7 +553,7 @@ mod tests {
             .expect("transfer did not end");
         }
 
-        async fn request(&self) -> Request {
+        pub async fn request(&self) -> Request {
             timeout(Duration::from_secs(10), async {
                 loop {
                     if let Some(request) = self.receiver.view.lock().unwrap().request.take() {
@@ -573,7 +581,7 @@ mod tests {
         view.transfer.as_ref().unwrap().retry.clone().unwrap()
     }
 
-    async fn reaches(node: &Engine, wanted: Phase) {
+    pub(in crate::engine) async fn reaches(node: &Engine, wanted: Phase) {
         let reached = timeout(Duration::from_secs(15), async {
             while phase(node) != Some(wanted.clone()) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -581,6 +589,16 @@ mod tests {
         })
         .await;
         assert!(reached.is_ok(), "wanted {wanted:?}, got {:?}", phase(node));
+    }
+
+    async fn pairing(node: &Engine) {
+        timeout(Duration::from_secs(10), async {
+            while node.view.lock().unwrap().pairing.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("no pairing arrived");
     }
 
     // AeroFile plan, piece 1: stop while preparing and connecting.
@@ -594,6 +612,7 @@ mod tests {
             let job = Job::Send {
                 target: Target::Address(pair.address()?),
                 device: "Studio".into(),
+                name: None,
                 paths,
                 verify: false,
             };
@@ -615,6 +634,7 @@ mod tests {
                         .with_ip_addr(silent.local_addr()?),
                 ),
                 device: "Studio".into(),
+                name: None,
                 paths: vec![file.clone()],
                 verify: false,
             },
@@ -639,7 +659,13 @@ mod tests {
             (false, Phase::Waiting, false),
         ] {
             pair.send(std::slice::from_ref(&file), verify)?;
-            let request = pair.request().await;
+            // While codes are compared the recipient has been told of no file to hold.
+            let request = if verify {
+                pairing(&pair.receiver).await;
+                None
+            } else {
+                Some(pair.request().await)
+            };
             reaches(&pair.sender, held).await;
             let (stopper, other) = if stopper_is_sender {
                 (&pair.sender, &pair.receiver)

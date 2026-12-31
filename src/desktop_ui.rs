@@ -1,14 +1,17 @@
 use crate::{
     AppCore,
     appearance::{paint_logo, size_label},
-    engine::{Engine, Job, SelectedFile, Target, Transfer, View, invite, resolve},
+    engine::{
+        Device, Engine, Job, Remembered, SelectedFile, Target, Transfer, View, invitation,
+        resolve_named,
+    },
     platform, wording,
 };
 use anyhow::Context as _;
 use eframe::egui::{
     self, Button, Color32, FontData, FontFamily, FontId, Frame, Margin, RichText, Stroke, Vec2,
 };
-use iroh::{EndpointAddr, EndpointId};
+use iroh::EndpointAddr;
 use std::{
     fs,
     io::Write,
@@ -80,10 +83,37 @@ impl Page {
 enum Recipient {
     Nearby(EndpointAddr),
     Remembered(String),
-    Manual { addr: EndpointAddr, verify: bool },
+    Manual {
+        addr: EndpointAddr,
+        verify: bool,
+        name: Option<String>,
+    },
 }
 
-type ConnectionResult = (EndpointAddr, bool);
+/// Where a send goes, whether it compares codes first, and the name to remember.
+fn destination(
+    recipient: &Recipient,
+    peers: &[crate::engine::Peer],
+) -> Option<(Target, bool, Option<String>)> {
+    Some(match recipient {
+        Recipient::Nearby(addr) => {
+            let peer = peers.iter().find(|peer| peer.addr.id == addr.id)?;
+            (Target::Address(peer.addr.clone()), false, None)
+        }
+        // Skipped while the device stays remembered; a retry after Forget compares.
+        Recipient::Remembered(route) => (Target::Route(route.clone()), true, None),
+        Recipient::Manual { addr, verify, name } => {
+            (Target::Address(addr.clone()), *verify, name.clone())
+        }
+    })
+}
+
+struct ConnectionResult {
+    addr: EndpointAddr,
+    verify: bool,
+    label: String,
+    name: Option<String>,
+}
 /// What a later launch added: nothing, or files, `true` when the selection was empty before.
 pub(crate) type LaterLaunch = Option<bool>;
 
@@ -109,6 +139,7 @@ pub(crate) struct App {
     remember_sender: bool,
     request_code: Option<String>,
     trust_error: Option<String>,
+    forget_error: Option<String>,
     qr: Option<(String, egui::TextureHandle)>,
     copied_until: Option<Instant>,
     hostname: String,
@@ -149,6 +180,7 @@ impl App {
             remember_sender: false,
             request_code: None,
             trust_error: None,
+            forget_error: None,
             qr: None,
             copied_until: None,
             hostname: platform::device_name(),
@@ -231,8 +263,8 @@ impl App {
     }
 
     fn send_page(&mut self, ui: &mut egui::Ui, state: &DesktopView, node: &Arc<Engine>) {
-        if state.busy || state.request.is_some() {
-            let (page, title, message, action) = if state.request.is_some() {
+        if state.busy || state.incoming() {
+            let (page, title, message, action) = if state.incoming() {
                 (
                     Page::Receive,
                     "Incoming request",
@@ -400,13 +432,14 @@ impl App {
         for peer in &state.peers {
             let selected =
                 matches!(&self.recipient,Some(Recipient::Nearby(a)) if a.id==peer.addr.id);
+            let label = node.nearby_label(peer);
             if ui
-                .push_id(peer.addr.id, |ui| device_row(ui, &peer.name, selected))
+                .push_id(peer.addr.id, |ui| device_row(ui, &label, selected))
                 .inner
                 .activated(ui)
             {
                 self.recipient = Some(Recipient::Nearby(peer.addr.clone()));
-                self.selected_name.clone_from(&peer.name);
+                self.selected_name = label;
                 self.review();
             }
         }
@@ -415,17 +448,23 @@ impl App {
         {
             self.review();
         }
-        match node.remembered_routes() {
-            Ok(routes) => {
-                if !routes.is_empty() {
+        match node.remembered() {
+            Ok(devices) => {
+                if devices.iter().any(|device| device.route.is_some()) {
                     ui.label(bold("Remembered devices", 14.));
                 }
-                for (id, route) in routes {
-                    let label = format!("Device {}", id.chars().take(12).collect::<String>());
+                for device in devices {
+                    let Some(route) = device.route else {
+                        continue;
+                    };
                     let selected = matches!(&self.recipient,Some(Recipient::Remembered(current)) if *current==route);
-                    if device_row(ui, &label, selected).activated(ui) {
+                    if ui
+                        .push_id(&device.id, |ui| device_row(ui, &device.label, selected))
+                        .inner
+                        .activated(ui)
+                    {
                         self.recipient = Some(Recipient::Remembered(route));
-                        self.selected_name = label;
+                        self.selected_name = device.label;
                         self.review();
                     }
                 }
@@ -441,19 +480,13 @@ impl App {
         let Some(recipient) = &self.recipient else {
             return;
         };
-        let (target, verify) = match recipient {
-            Recipient::Nearby(addr) => {
-                let Some(peer) = state.peers.iter().find(|peer| peer.addr.id == addr.id) else {
-                    return;
-                };
-                (Target::Address(peer.addr.clone()), false)
-            }
-            Recipient::Remembered(route) => (Target::Route(route.clone()), false),
-            Recipient::Manual { addr, verify } => (Target::Address(addr.clone()), *verify),
+        let Some((target, verify, name)) = destination(recipient, &state.peers) else {
+            return;
         };
         let job = Job::Send {
             target,
             device: self.selected_name.clone(),
+            name,
             paths: state.files.iter().map(|file| file.path.clone()).collect(),
             verify,
         };
@@ -461,17 +494,29 @@ impl App {
         self.page = Page::Transfers;
     }
     fn receive_page(&mut self, ui: &mut egui::Ui, state: &DesktopView, node: &Arc<Engine>) {
+        if let Some((from, code)) = &state.pairing {
+            card(ui, ui.available_width(), PANEL, BORDER, |ui| {
+                heading(ui, &wording::pairing_title(from));
+                ui.separator();
+                comparison(ui, wording::compare_prompt(from.new), code);
+                muted(ui, wording::PAIRING_WAIT);
+                if ui.button("Decline").activated(ui)
+                    && let Some(current) = {
+                        let mut view = node.view.lock().unwrap();
+                        view.pairing.take_if(|pairing| pairing.code == *code)
+                    }
+                {
+                    let _ = current.decline.send(());
+                }
+            });
+            return;
+        }
         if let Some(request) = &state.request {
             card(ui, ui.available_width(), PANEL, BORDER, |ui| {
                 heading(
                     ui,
-                    &format!(
-                        "{} · {}",
-                        count(request.files.len().max(1)),
-                        size_label(request.size)
-                    ),
+                    &wording::request_title(&request.from, request.files.len().max(1)),
                 );
-                muted(ui, format!("From {}", &request.peer.to_string()[..12]));
                 if request.files.is_empty() {
                     file_row(ui, &request.name, request.size, false);
                 } else {
@@ -482,11 +527,13 @@ impl App {
                         file_row(ui, &file.name, file.size, false);
                     }
                 }
-                if node.trusted(request.peer) {
+                muted(ui, format!("{} in total", size_label(request.size)));
+                ui.separator();
+                if node.trusted(request.from.id) {
                     ui.colored_label(GREEN, "Remembered device");
                 } else {
-                    comparison(ui, &request.code);
-                    ui.checkbox(&mut self.remember_sender, "Codes match · remember device")
+                    comparison(ui, wording::compare_prompt(true), &request.code);
+                    ui.checkbox(&mut self.remember_sender, "Codes match, remember it")
                         .activated(ui);
                 }
                 if let Some(error) = &self.trust_error {
@@ -498,7 +545,7 @@ impl App {
                         .activated(ui)
                     {
                         if self.remember_sender
-                            && let Err(error) = node.remember(request.peer)
+                            && let Err(error) = node.remember(&request.from)
                         {
                             self.trust_error = Some(format!("Could not remember device: {error}"));
                             return;
@@ -584,7 +631,7 @@ impl App {
                 );
                 return;
             }
-            let token = invite(&addr);
+            let token = invitation(&addr, node.own_name().as_deref());
             if self
                 .qr
                 .as_ref()
@@ -635,9 +682,68 @@ impl App {
         });
     }
 
-    fn settings_page(&mut self, ui: &mut egui::Ui) {
+    fn remembered_devices(&mut self, ui: &mut egui::Ui, node: &Engine) {
+        heading(ui, "Remembered devices");
+        let devices = match node.remembered() {
+            Ok(devices) => devices,
+            Err(error) => {
+                ui.colored_label(RED, format!("Could not load remembered devices: {error}"));
+                return;
+            }
+        };
+        if devices.is_empty() {
+            muted(ui, "None yet.");
+        }
+        for device in devices {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .push_id(&device.id, |ui| ui.button("Forget"))
+                        .inner
+                        .activated(ui)
+                    {
+                        self.forget(node, &device);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(bold(&device.label, 13.)).wrap());
+                    });
+                });
+            });
+        }
+        if let Some(error) = &self.forget_error {
+            ui.colored_label(RED, error);
+        }
+    }
+
+    fn forget(&mut self, node: &Engine, device: &Remembered) {
+        if let Err(error) = node.forget(&device.id) {
+            self.forget_error = Some(format!("Could not forget the device: {error}"));
+            return;
+        }
+        self.forget_error = None;
+        let chosen = match &self.recipient {
+            Some(Recipient::Remembered(route)) => device.route.as_ref() == Some(route),
+            Some(Recipient::Manual { addr, .. }) => addr.id.to_string() == device.id,
+            _ => false,
+        };
+        if let Some(Recipient::Nearby(addr)) = &self.recipient
+            && let Some(label) = node.label_after_forget(addr.id, &device.id)
+        {
+            self.selected_name = label;
+        }
+        if chosen {
+            self.recipient = None;
+            if self.step == Step::Review {
+                self.step = Step::Device;
+            }
+        }
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui, node: &Engine) {
         heading(ui, "Device identity");
         property(ui, "Visible device name", &self.hostname);
+        ui.separator();
+        self.remembered_devices(ui, node);
         ui.separator();
         heading(ui, "Appearance");
         let mut scale = self.interface_scale;
@@ -700,13 +806,13 @@ impl App {
         };
         if let Some(pending) = &mut connect.pending {
             match pending.try_recv() {
-                Ok(Ok((addr, verify))) => {
-                    self.selected_name = if verify {
-                        connect.input.trim().to_owned()
-                    } else {
-                        format!("Device {}", &addr.id.to_string()[..12])
-                    };
-                    self.recipient = Some(Recipient::Manual { addr, verify });
+                Ok(Ok(found)) => {
+                    self.selected_name = found.label;
+                    self.recipient = Some(Recipient::Manual {
+                        addr: found.addr,
+                        verify: found.verify,
+                        name: found.name,
+                    });
                     self.review();
                     return;
                 }
@@ -787,9 +893,20 @@ impl App {
                         connect.error = None;
                         connect.pending = Some(receive);
                         let ctx = ctx.clone();
+                        let node = self.core.node.clone();
                         self.core.rt.spawn(async move {
                             let verify = target.parse::<std::net::SocketAddr>().is_ok();
-                            let result = resolve(&target).await.map(|addr| (addr, verify));
+                            let result = resolve_named(&target).await.map(|(addr, claimed)| {
+                                let typed = verify.then_some(target.as_str());
+                                let (label, name) =
+                                    node.connection(addr.id, claimed.as_deref(), typed);
+                                ConnectionResult {
+                                    addr,
+                                    verify,
+                                    label,
+                                    name,
+                                }
+                            });
                             let _ = send.send(result);
                             ctx.request_repaint();
                         });
@@ -826,8 +943,10 @@ impl eframe::App for App {
             self.drop_worker = None;
         }
         // Before the snapshot, so an arrival is never paired with the older selection.
-        let occupied =
-            node.slot.available_permits() == 0 || node.view.lock().unwrap().request.is_some();
+        let occupied = node.slot.available_permits() == 0 || {
+            let view = node.view.lock().unwrap();
+            view.request.is_some() || view.pairing.is_some()
+        };
         self.follow_later_launches(ctx, occupied);
         let state = {
             let view = node.view.lock().unwrap();
@@ -835,7 +954,7 @@ impl eframe::App for App {
             state.busy = node.slot.available_permits() == 0;
             state
         };
-        if self.page == Page::Send && !state.busy && state.request.is_none() {
+        if self.page == Page::Send && !state.busy && !state.incoming() {
             self.opened_files_waiting = false;
         }
         if !self.choosing()
@@ -847,7 +966,11 @@ impl eframe::App for App {
         if state.files.is_empty() {
             self.step = Step::Files;
         }
-        let request = state.request.as_ref().map(|r| r.code.clone());
+        let request = state
+            .request
+            .as_ref()
+            .map(|r| r.code.clone())
+            .or_else(|| state.pairing.as_ref().map(|(_, code)| code.clone()));
         if self.request_code != request {
             self.remember_sender = false;
             self.trust_error = None;
@@ -857,7 +980,7 @@ impl eframe::App for App {
             self.request_code = request;
         }
         let can_drop = !state.busy
-            && state.request.is_none()
+            && !state.incoming()
             && self.connect.is_none()
             && self.file_dialog.is_none();
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
@@ -917,12 +1040,12 @@ impl eframe::App for App {
                     brand(ui);
                 }
                 if self.page != Page::Send {
-                    if state.request.is_some() && self.page == Page::Settings {
+                    if state.incoming() && self.page == Page::Settings {
                         if ui.add(link("Incoming request  →")).activated(ui) {
                             self.page = Page::Receive;
                         }
                     } else if state.busy
-                        && state.request.is_none()
+                        && !state.incoming()
                         && self.page != Page::Transfers
                         && ui.add(link("Review transfer  →")).activated(ui)
                     {
@@ -962,7 +1085,7 @@ impl eframe::App for App {
                                     Page::Send => self.send_page(ui, &state, &node),
                                     Page::Receive => self.receive_page(ui, &state, &node),
                                     Page::Transfers => self.transfers_page(ui, &state, &node),
-                                    Page::Settings => self.settings_page(ui),
+                                    Page::Settings => self.settings_page(ui, &node),
                                 }
                             });
                         });
@@ -1041,7 +1164,7 @@ struct Incoming {
     name: String,
     files: Vec<crate::engine::Offer>,
     size: u64,
-    peer: EndpointId,
+    from: Device,
     code: String,
 }
 
@@ -1053,11 +1176,20 @@ struct DesktopView {
     transfer: Option<Transfer>,
     ad: String,
     request: Option<Incoming>,
+    /// The sender being compared with, and the code, before its files are known.
+    pairing: Option<(Device, String)>,
     code: String,
     completed: Option<PathBuf>,
     busy: bool,
-    trust_target: Option<EndpointAddr>,
+    trust_target: Option<(EndpointAddr, Option<String>)>,
     verify_sender: bool,
+}
+
+impl DesktopView {
+    /// Another device is waiting on this one.
+    fn incoming(&self) -> bool {
+        self.request.is_some() || self.pairing.is_some()
+    }
 }
 
 impl From<&View> for DesktopView {
@@ -1077,9 +1209,13 @@ impl From<&View> for DesktopView {
                 name: request.offer.name.clone(),
                 files: request.files.clone(),
                 size: request.offer.size,
-                peer: request.peer,
+                from: request.from.clone(),
                 code: request.code.clone(),
             }),
+            pairing: view
+                .pairing
+                .as_ref()
+                .map(|pairing| (pairing.device.clone(), pairing.code.clone())),
             code: view.code.clone(),
             completed: view.completed.clone(),
             busy: false,
@@ -1229,6 +1365,27 @@ fn make_qr(ctx: &egui::Context, token: &str) -> Option<egui::TextureHandle> {
         }
     }
     Some(ctx.load_texture("desktop_invitation", image, egui::TextureOptions::NEAREST))
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+
+    // Forget must also reach a failed send's retry and a batch waiting to resume.
+    #[test]
+    fn a_remembered_recipient_is_checked_again_and_a_nearby_one_is_not() {
+        let id = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let peer = crate::engine::Peer {
+            name: "Pixel 9".into(),
+            addr: EndpointAddr::new(id),
+        };
+        let compares = |recipient| {
+            destination(&recipient, std::slice::from_ref(&peer)).map(|(_, verify, _)| verify)
+        };
+        let route = crate::engine::invite(&peer.addr);
+        assert_eq!(compares(Recipient::Remembered(route)), Some(true));
+        assert_eq!(compares(Recipient::Nearby(peer.addr.clone())), Some(false));
+    }
 }
 
 #[cfg(test)]

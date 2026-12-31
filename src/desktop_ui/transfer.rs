@@ -11,7 +11,7 @@ impl App {
         state: &DesktopView,
         node: &Arc<Engine>,
     ) {
-        if state.request.is_some() {
+        if state.request.is_some() || state.pairing.is_some() {
             if empty(
                 ui,
                 Page::Receive,
@@ -222,7 +222,7 @@ impl App {
         if state.code.is_empty() {
             return;
         }
-        comparison(ui, &state.code);
+        comparison(ui, "Compare on both devices", &state.code);
         if state.verify_sender {
             ui.horizontal_wrapped(|ui| {
                 for (label, confirmed) in [("Codes match", true), ("Cancel", false)] {
@@ -243,10 +243,10 @@ impl App {
                     }
                 }
             });
-        } else if let Some(target) = &state.trust_target
+        } else if let Some((target, name)) = &state.trust_target
             && !node.trusted(target.id)
             && ui.button("Codes match · remember device").activated(ui)
-            && let Err(error) = node.remember_route(target)
+            && let Err(error) = node.remember_route(target, name.as_deref())
         {
             self.trust_error = Some(format!("Could not remember device: {error}"));
         }
