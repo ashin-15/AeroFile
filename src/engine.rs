@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use bao_tree::{ChunkNum, ChunkRanges};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
-    endpoint::{Connection, presets},
+    endpoint::{ConnectOptions, Connection, presets},
 };
 use iroh_blobs::{Hash, store::fs::FsStore};
 use iroh_blobs::{
@@ -30,8 +30,13 @@ use tokio::{
 };
 
 mod batch;
+mod device;
+mod pairing;
 mod transfer;
 pub use batch::SelectedFile;
+pub use device::{Device, Remembered};
+pub use pairing::Pairing;
+use pairing::{Hello, Offered};
 pub use transfer::{Direction, Failure, Item, Job, Phase, Target, Transfer};
 use transfer::{Sources, short_id};
 
@@ -51,7 +56,7 @@ pub struct Offer {
 pub struct Request {
     pub offer: Offer,
     pub files: Vec<Offer>,
-    pub peer: EndpointId,
+    pub from: Device,
     pub code: String,
     pub answer: oneshot::Sender<Option<PathBuf>>,
     /// The first folder for this batch became unusable and another is needed.
@@ -65,6 +70,7 @@ pub struct View {
     pub discovery_error: Option<String>,
     pub advertisement: String,
     pub request: Option<Request>,
+    pub pairing: Option<Pairing>,
     pub code: String,
     pub files: Vec<SelectedFile>,
     /// Sources of the send in flight. Their private copies must outlive a Remove until it ends.
@@ -77,7 +83,8 @@ pub struct View {
     pub android_error: Option<String>,
     pub completed: Option<PathBuf>,
     pub selecting_destination: bool,
-    pub trust_target: Option<EndpointAddr>,
+    /// The recipient of the current send, and the name to remember it by.
+    pub trust_target: Option<(EndpointAddr, Option<String>)>,
     pub verify_sender: Option<oneshot::Sender<bool>>,
 }
 pub type Shared = Arc<Mutex<View>>;
@@ -88,6 +95,8 @@ pub struct Engine {
     pub receiving: AtomicBool,
     pub slot: Semaphore,
     pub port: u16,
+    /// What this device calls itself.
+    pub name: Mutex<Option<String>>,
     root: PathBuf,
     meter: watch::Sender<bool>,
     consent: tokio::sync::Notify,
@@ -114,12 +123,37 @@ pub fn invite(addr: &EndpointAddr) -> String {
     }
     url.into()
 }
+/// An invitation to hand to another person. It also says what this device is called.
+pub fn invitation(addr: &EndpointAddr, name: Option<&str>) -> String {
+    let mut url = url::Url::parse(&invite(addr)).unwrap();
+    if let Some(name) = name {
+        url.query_pairs_mut().append_pair("name", name);
+    }
+    url.into()
+}
 pub async fn resolve(input: &str) -> Result<EndpointAddr> {
+    Ok(resolve_named(input).await?.0)
+}
+/// Also returns the name the other device claims, when it gives one.
+pub async fn resolve_named(input: &str) -> Result<(EndpointAddr, Option<String>)> {
     if let Ok(ip) = input.trim().parse::<SocketAddr>() {
         let mut stream = timeout(Duration::from_secs(6), TcpStream::connect(ip)).await??;
         let mut id = [0; 64];
         timeout(Duration::from_secs(4), stream.read_exact(&mut id)).await??;
-        return Ok(EndpointAddr::new(std::str::from_utf8(&id)?.parse()?).with_ip_addr(ip));
+        let addr = EndpointAddr::new(std::str::from_utf8(&id)?.parse()?).with_ip_addr(ip);
+        // Older versions close after the ID, which leaves this empty.
+        let mut name = Vec::new();
+        let named = timeout(
+            Duration::from_secs(1),
+            stream
+                .take(device::NAME_BYTES as u64)
+                .read_to_end(&mut name),
+        )
+        .await;
+        let name = matches!(named, Ok(Ok(_)))
+            .then(|| device::clean(&String::from_utf8_lossy(&name)))
+            .flatten();
+        return Ok((addr, name));
     }
     let url = url::Url::parse(input.trim())?;
     ensure!(
@@ -135,15 +169,17 @@ pub async fn resolve(input: &str) -> Result<EndpointAddr> {
             .1
             .parse()?,
     );
+    let mut name = None;
     for (k, v) in pairs {
         match k.as_ref() {
+            "name" => name = device::clean(&v),
             "at" => addr = addr.with_ip_addr(v.parse()?),
             "via" => addr = addr.with_relay_url(v.parse()?),
             _ => {}
         }
     }
     ensure!(!addr.is_empty(), "Invitation has no route");
-    Ok(addr)
+    Ok((addr, name))
 }
 pub fn configured_port() -> Result<u16> {
     Ok(std::env::var("AEROFILE_PORT")
@@ -162,6 +198,12 @@ fn code(connection: &Connection) -> Result<String> {
         .export_keying_material(&mut bytes, b"EXPORTER-AeroFile-Pairing-v1", b"")
         .map_err(|_| anyhow::anyhow!("Could not generate pairing code"))?;
     Ok(bytes.iter().map(|byte| format!("{byte:02X}")).collect())
+}
+fn own_name() -> Option<String> {
+    #[cfg(target_os = "android")]
+    return crate::platform::device_name();
+    #[cfg(not(target_os = "android"))]
+    Some(crate::platform::device_name())
 }
 impl Engine {
     pub async fn start(root: PathBuf, view: Shared) -> Result<Arc<Self>> {
@@ -193,6 +235,7 @@ impl Engine {
             [rand::random::<[u8; 32]>().as_slice()],
         )?;
         batch::initialize(&db)?;
+        device::initialize(&db)?;
         let completed = db.query_row(
             "SELECT path FROM receipts ORDER BY id DESC LIMIT 1",
             [],
@@ -207,7 +250,13 @@ impl Engine {
             let builder = Endpoint::builder(presets::Minimal)
                 .secret_key(SecretKey::from_bytes(&key))
                 .relay_mode(mode.clone())
-                .alpns(vec![ALPN.into(), batch::ALPN.into()]);
+                // The first of these that the sender also offers is chosen.
+                .alpns(vec![
+                    pairing::ALPN.into(),
+                    pairing::BATCH_ALPN.into(),
+                    ALPN.into(),
+                    batch::ALPN.into(),
+                ]);
             let ep = match local_port {
                 Some(port) => builder.bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))?,
                 None => builder.clear_ip_transports(),
@@ -247,6 +296,7 @@ impl Engine {
         let node = Arc::new(Self {
             ep,
             port,
+            name: Mutex::new(own_name()),
             view,
             db: Mutex::new(db),
             receiving: AtomicBool::new(false),
@@ -265,11 +315,11 @@ impl Engine {
             tokio::spawn(async move {
                 while let Ok((mut socket, _)) = lookup.accept().await {
                     if n.receiving.load(Ordering::Acquire) {
-                        let _ = timeout(
-                            Duration::from_secs(1),
-                            socket.write_all(n.ep.id().to_string().as_bytes()),
-                        )
-                        .await;
+                        // Older versions read the 64-byte ID and ignore what follows.
+                        let answer = format!("{}{}", n.ep.id(), n.own_name().unwrap_or_default());
+                        let _ =
+                            timeout(Duration::from_secs(1), socket.write_all(answer.as_bytes()))
+                                .await;
                     }
                 }
             });
@@ -291,10 +341,13 @@ impl Engine {
                     let result = async {
                         let conn = timeout(Duration::from_secs(10), incoming).await??;
                         n.track(&conn);
-                        if conn.alpn() == batch::ALPN {
-                            n.receive_batch(conn).await
+                        let Some(offered) = n.await_offer(&conn).await? else {
+                            return Ok(());
+                        };
+                        if pairing::is_batch(conn.alpn()) {
+                            n.receive_batch(conn, offered).await
                         } else {
-                            n.receive(conn).await
+                            n.receive(conn, offered).await
                         }
                     }
                     .await;
@@ -310,14 +363,7 @@ impl Engine {
         self.stop.send_replace(None);
         Ok(Slot(self))
     }
-    fn device_label(&self, id: EndpointId) -> String {
-        let view = self.view.lock().unwrap();
-        view.nearby
-            .values()
-            .find(|peer| peer.addr.id == id)
-            .map_or_else(|| short_id(id), |peer| peer.name.clone())
-    }
-    fn incoming_transfer(&self, peer: EndpointId, files: &[Offer]) {
+    fn incoming_transfer(&self, from: &Device, files: &[Offer]) {
         let files = files
             .iter()
             .map(|file| Item {
@@ -326,11 +372,10 @@ impl Engine {
                 path: None,
             })
             .collect();
-        // The receiver is shown the code, not a name the sender claims for itself.
         self.view
             .lock()
             .unwrap()
-            .show(Transfer::new(Direction::Receive, short_id(peer), files));
+            .show(Transfer::new(Direction::Receive, from.label(), files));
     }
     #[cfg(target_os = "android")]
     pub fn metering(&self, value: bool) {
@@ -355,45 +400,6 @@ impl Engine {
     pub fn allow_meter(&self) {
         self.consent.notify_one();
     }
-    pub fn trusted(&self, id: EndpointId) -> bool {
-        self.db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM trusted WHERE id=?)",
-                [id.to_string()],
-                |r| r.get(0),
-            )
-            .unwrap_or(false)
-    }
-    pub fn remember(&self, id: EndpointId) -> Result<()> {
-        self.db
-            .lock()
-            .unwrap()
-            .execute("INSERT OR IGNORE INTO trusted VALUES(?)", [id.to_string()])?;
-        Ok(())
-    }
-    pub fn remember_route(&self, addr: &EndpointAddr) -> Result<()> {
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        tx.execute(
-            "INSERT OR IGNORE INTO trusted VALUES(?)",
-            [addr.id.to_string()],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO routes VALUES(?,?)",
-            params![addr.id.to_string(), invite(addr)],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-    pub fn remembered_routes(&self) -> Result<Vec<(String, String)>> {
-        let db = self.db.lock().unwrap();
-        let mut statement = db.prepare("SELECT id, route FROM routes ORDER BY id")?;
-        Ok(statement
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?)
-    }
     async fn network_gate(&self, allowed: &mut bool) -> Result<()> {
         if *allowed {
             return Ok(());
@@ -410,11 +416,14 @@ impl Engine {
         }
         Ok(())
     }
-    async fn receive(&self, conn: Connection) -> Result<()> {
-        let (mut reply, mut stream) = timeout(Duration::from_secs(10), conn.accept_bi()).await??;
-        let offer: Offer = serde_json::from_slice(
-            &timeout(Duration::from_secs(10), stream.read_to_end(4096)).await??,
-        )?;
+    async fn receive(&self, conn: Connection, offered: Offered) -> Result<()> {
+        let Offered {
+            mut reply,
+            mut stream,
+        } = offered;
+        let wire = timeout(Duration::from_secs(10), stream.read_to_end(4096)).await??;
+        let offer: Offer = serde_json::from_slice(&wire)?;
+        let claimed = serde_json::from_slice::<Hello>(&wire)?.from;
         ensure!(
             offer.name.len() <= 255
                 && !offer.name.is_empty()
@@ -428,11 +437,13 @@ impl Engine {
         let size = offer.size;
         let hash = offer.hash;
         let (answer, decision) = oneshot::channel();
-        self.incoming_transfer(peer, std::slice::from_ref(&offer));
+        self.learn_name(peer, claimed.as_deref())?;
+        let from = self.identify(peer, claimed.as_deref());
+        self.incoming_transfer(&from, std::slice::from_ref(&offer));
         self.view.lock().unwrap().request = Some(Request {
             offer,
             files: Vec::new(),
-            peer,
+            from,
             code: code(&conn)?,
             answer,
             replacement: false,
@@ -551,6 +562,7 @@ impl Engine {
     ) -> Result<()> {
         self.perform(Job::Send {
             device: short_id(addr.id),
+            name: None,
             target: Target::Address(addr),
             paths: vec![path],
             verify: manual_address,
@@ -562,14 +574,18 @@ impl Engine {
             Job::Send {
                 target,
                 device,
+                name,
                 paths,
                 verify,
             } => {
                 #[cfg(target_os = "android")]
                 crate::platform::job()?;
                 match paths.as_slice() {
-                    [path] => self.send_file(target, path, verify).await.map(drop),
-                    _ => self.prepare_batch(target, device, paths, verify).await,
+                    [path] => self.send_file(target, name, path, verify).await.map(drop),
+                    _ => {
+                        self.prepare_batch(target, device, name, paths, verify)
+                            .await
+                    }
                 }
             }
             Job::Resume(id) => self.resume(id).await,
@@ -593,8 +609,23 @@ impl Engine {
         }
         Ok(addr)
     }
-    async fn connect(&self, addr: EndpointAddr, alpn: &[u8]) -> Result<Connection> {
-        let conn = timeout(Duration::from_secs(20), self.ep.connect(addr, alpn))
+    /// `hold` is the protocol to prefer when the recipient can wait for a code comparison.
+    async fn connect(
+        &self,
+        addr: EndpointAddr,
+        alpn: &[u8],
+        hold: Option<&[u8]>,
+    ) -> Result<Connection> {
+        let connect = async {
+            let (first, rest) = match hold {
+                Some(hold) => (hold, vec![alpn.to_vec()]),
+                None => (alpn, Vec::new()),
+            };
+            let options = ConnectOptions::new().with_additional_alpns(rest);
+            let connecting = self.ep.connect_with_opts(addr, first, options).await?;
+            anyhow::Ok(connecting.await?)
+        };
+        let conn = timeout(Duration::from_secs(20), connect)
             .await
             .context("Could not reach the recipient")??;
         self.track(&conn);
@@ -609,7 +640,22 @@ impl Engine {
             _ = conn.closed() => false,
         })
     }
-    async fn send_file(&self, target: Target, path: &Path, manual_address: bool) -> Result<u64> {
+    /// Shows the code and who it is for while the send is running.
+    fn show_code(&self, conn: &Connection, addr: EndpointAddr, name: Option<String>) -> Result<()> {
+        let code = code(conn)?;
+        let name = name.or_else(|| self.nearby_name(addr.id));
+        let mut view = self.view.lock().unwrap();
+        view.code = code;
+        view.trust_target = Some((addr, name));
+        Ok(())
+    }
+    async fn send_file(
+        &self,
+        target: Target,
+        name: Option<String>,
+        path: &Path,
+        manual_address: bool,
+    ) -> Result<u64> {
         let mut allowed = false;
         let mut asked = 0;
         let scratch = tempfile::tempdir_in(&self.root)?;
@@ -630,18 +676,24 @@ impl Engine {
         });
         self.phase(Phase::Connecting);
         let addr = self.locate(target).await?;
-        let conn = self.connect(addr.clone(), ALPN).await?;
-        {
-            let mut view = self.view.lock().unwrap();
-            view.code = code(&conn)?;
-            view.trust_target = Some(addr);
+        let compare = manual_address && !self.trusted(addr.id);
+        let conn = self
+            .connect(addr.clone(), ALPN, compare.then_some(pairing::ALPN))
+            .await?;
+        self.show_code(&conn, addr, name)?;
+        let held = pairing::is_held(conn.alpn());
+        if held {
+            self.compare_first(&conn).await?;
         }
         let (mut stream, mut reply) = conn.open_bi().await?;
-        stream.write_all(&serde_json::to_vec(&offer)?).await?;
+        let mut message = serde_json::to_value(&offer)?;
+        if let Some(from) = self.own_name() {
+            message["from"] = from.into();
+        }
+        stream.write_all(&serde_json::to_vec(&message)?).await?;
         stream.finish()?;
-        if manual_address && !self.trusted(conn.remote_id()) && !self.confirm_code(&conn).await? {
-            conn.close(1u32.into(), b"unverified");
-            bail!("Pairing was cancelled");
+        if compare && !held {
+            self.require_codes(&conn).await?;
         }
         self.phase(Phase::Waiting);
         let mut receipt = Box::pin(reply.read_to_end(64));
@@ -732,6 +784,7 @@ impl Drop for Slot {
     fn drop(&mut self) {
         let mut v = self.0.view.lock().unwrap();
         v.request = None;
+        v.pairing = None;
         v.selecting_destination = false;
         v.trust_target = None;
         v.verify_sender = None;
@@ -771,16 +824,7 @@ mod tests {
             let s = sender.clone();
             async move { s.send(addr, file, true).await }
         });
-        let req = timeout(Duration::from_secs(15), async {
-            loop {
-                if let Some(req) = receiver.view.lock().unwrap().request.take() {
-                    break req;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await?;
-        assert_eq!(req.code, sender.view.lock().unwrap().code);
+        // Codes are compared before the recipient is told what is being sent.
         let confirmation = timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(confirm) = sender.view.lock().unwrap().verify_sender.take() {
@@ -790,7 +834,18 @@ mod tests {
             }
         })
         .await?;
+        let code = sender.view.lock().unwrap().code.clone();
         confirmation.send(true).unwrap();
+        let req = timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(req) = receiver.view.lock().unwrap().request.take() {
+                    break req;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert_eq!(req.code, code);
         let target = b.path().join("received.bin");
         receiver.meter.send_replace(true);
         req.answer.send(Some(target.clone())).unwrap();

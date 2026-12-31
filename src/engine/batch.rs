@@ -21,6 +21,9 @@ pub struct SelectedFile {
 struct Manifest {
     id: String,
     files: Vec<Offer>,
+    /// The sender's name. Only on the wire: a renamed device must still match what was approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<String>,
 }
 
 impl Manifest {
@@ -248,6 +251,7 @@ impl Engine {
         );
         self.perform(Job::Send {
             device: short_id(addr.id),
+            name: None,
             target: Target::Address(addr),
             paths,
             verify,
@@ -259,6 +263,7 @@ impl Engine {
         &self,
         target: Target,
         device: String,
+        name: Option<String>,
         paths: Vec<PathBuf>,
         verify: bool,
     ) -> Result<()> {
@@ -301,10 +306,15 @@ impl Engine {
                 };
                 files.push(Offer { name, size, hash });
             }
-            let manifest = Manifest { id, files };
+            let manifest = Manifest {
+                id,
+                files,
+                from: None,
+            };
             manifest.validate()?;
+            // Leaves room for the sender's name, added when the batch is sent.
             ensure!(
-                serde_json::to_vec(&manifest)?.len() <= FRAME_LIMIT,
+                serde_json::to_vec(&manifest)?.len() <= FRAME_LIMIT - 1024,
                 "Too much batch metadata"
             );
             Ok::<_, anyhow::Error>(manifest)
@@ -351,7 +361,7 @@ impl Engine {
             transfer.retry = Some(Job::Resume(id));
         });
         self.phase(Phase::Connecting);
-        self.run_batch(addr, &manifest, verify).await
+        self.run_batch(addr, name, &manifest, verify).await
     }
 
     /// The files and device of a batch, from this run if possible and from its manifest if not.
@@ -393,7 +403,10 @@ impl Engine {
             })
             .unwrap_or_default();
         Sources {
-            device: route.map_or_else(|| "the recipient".into(), |id| self.device_label(id)),
+            device: route.map_or_else(
+                || "the recipient".into(),
+                |id| self.identify(id, None).name(),
+            ),
             files,
         }
     }
@@ -421,13 +434,14 @@ impl Engine {
             })?;
         let manifest: Manifest = serde_json::from_str(&manifest)?;
         let addr = self.locate(Target::Route(route)).await?;
+        let name = self.identify(addr.id, None).name;
         self.db.lock().unwrap().execute(
             "UPDATE batch_outgoing SET touched = ? WHERE id = ?",
             params![now(), id],
         )?;
         #[cfg(target_os = "android")]
         crate::platform::job()?;
-        self.run_batch(addr, &manifest, verify).await
+        self.run_batch(addr, name, &manifest, verify).await
     }
 
     pub fn discard_batch(self: &Arc<Self>, id: &str) -> Result<()> {
@@ -547,9 +561,19 @@ impl Engine {
         Ok(())
     }
 
-    async fn run_batch(&self, addr: EndpointAddr, manifest: &Manifest, verify: bool) -> Result<()> {
-        let conn = self.connect(addr.clone(), ALPN).await?;
-        let result = self.serve_batch(&conn, addr, manifest, verify).await;
+    async fn run_batch(
+        &self,
+        addr: EndpointAddr,
+        name: Option<String>,
+        manifest: &Manifest,
+        verify: bool,
+    ) -> Result<()> {
+        let compare = verify && !self.trusted(addr.id);
+        let conn = self
+            .connect(addr.clone(), ALPN, compare.then_some(pairing::BATCH_ALPN))
+            .await?;
+        self.show_code(&conn, addr, name)?;
+        let result = self.serve_batch(&conn, manifest, compare).await;
         // A failure is reported from the connection as the peer left it, so only close on success.
         if result.is_ok() {
             conn.close(0u32.into(), b"finished");
@@ -560,21 +584,23 @@ impl Engine {
     async fn serve_batch(
         &self,
         conn: &Connection,
-        addr: EndpointAddr,
         manifest: &Manifest,
-        verify: bool,
+        compare: bool,
     ) -> Result<()> {
         let total = manifest.validate()?;
-        let (mut offer, mut reply) = conn.open_bi().await?;
-        offer.write_all(&serde_json::to_vec(manifest)?).await?;
-        offer.finish()?;
-        {
-            let mut view = self.view.lock().unwrap();
-            view.code = code(conn)?;
-            view.trust_target = Some(addr);
+        let held = pairing::is_held(conn.alpn());
+        if held {
+            self.compare_first(conn).await?;
         }
-        if verify && !self.trusted(conn.remote_id()) {
-            ensure!(self.confirm_code(conn).await?, "Pairing was cancelled");
+        let (mut offer, mut reply) = conn.open_bi().await?;
+        let mut message = serde_json::to_value(manifest)?;
+        if let Some(from) = self.own_name() {
+            message["from"] = from.into();
+        }
+        offer.write_all(&serde_json::to_vec(&message)?).await?;
+        offer.finish()?;
+        if compare && !held {
+            self.require_codes(conn).await?;
         }
         self.phase(Phase::Waiting);
         match timeout(Duration::from_secs(190), read_response(&mut reply)).await?? {
@@ -660,10 +686,14 @@ impl Engine {
         result
     }
 
-    pub(super) async fn receive_batch(&self, conn: Connection) -> Result<()> {
-        let (mut reply, mut stream) = timeout(Duration::from_secs(10), conn.accept_bi()).await??;
+    pub(super) async fn receive_batch(&self, conn: Connection, offered: Offered) -> Result<()> {
+        let Offered {
+            mut reply,
+            mut stream,
+        } = offered;
         let wire = timeout(Duration::from_secs(10), stream.read_to_end(FRAME_LIMIT)).await??;
-        let manifest: Manifest = serde_json::from_slice(&wire)?;
+        let mut manifest: Manifest = serde_json::from_slice(&wire)?;
+        let claimed = manifest.from.take();
         let total = manifest.validate()?;
         let peer = conn.remote_id();
         let peer_text = peer.to_string();
@@ -679,7 +709,9 @@ impl Engine {
                 )
                 .optional()?
         };
-        self.incoming_transfer(peer, &manifest.files);
+        self.learn_name(peer, claimed.as_deref())?;
+        let from = self.identify(peer, claimed.as_deref());
+        self.incoming_transfer(&from, &manifest.files);
         let folder = if let Some((original, folder)) = existing {
             ensure!(
                 serde_json::from_str::<Manifest>(&original)? == manifest,
@@ -704,6 +736,7 @@ impl Engine {
                 let Some(new_folder) = self
                     .choose_batch_folder(
                         &conn,
+                        &from,
                         &manifest,
                         total,
                         "Choose a new folder for pending files",
@@ -737,7 +770,7 @@ impl Engine {
         } else {
             let label = format!("{} files", manifest.files.len());
             let Some(folder) = self
-                .choose_batch_folder(&conn, &manifest, total, &label, false)
+                .choose_batch_folder(&conn, &from, &manifest, total, &label, false)
                 .await?
             else {
                 self.phase(Phase::Declined);
@@ -794,6 +827,7 @@ impl Engine {
     async fn choose_batch_folder(
         &self,
         conn: &Connection,
+        from: &Device,
         manifest: &Manifest,
         total: u64,
         label: &str,
@@ -807,7 +841,7 @@ impl Engine {
                 hash: manifest.files[0].hash,
             },
             files: manifest.files.clone(),
-            peer: conn.remote_id(),
+            from: from.clone(),
             code: code(conn)?,
             answer,
             replacement,
@@ -1037,6 +1071,7 @@ mod tests {
         let mut manifest = Manifest {
             id: "a".repeat(32),
             files: vec![offer.clone(); 2],
+            from: None,
         };
         assert_eq!(manifest.validate().unwrap(), 16);
         for name in ["", ".", "..", "nested/file", "nested\\file", "line\nbreak"] {
@@ -1300,7 +1335,7 @@ mod tests {
             let source = source.to_owned();
             async move {
                 sender
-                    .send_file(Target::Address(addr), &source, false)
+                    .send_file(Target::Address(addr), None, &source, false)
                     .await
             }
         });

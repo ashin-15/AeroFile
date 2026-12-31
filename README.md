@@ -51,7 +51,7 @@ Pick a device, share files, and see when the recipient has saved and verified th
 | --- | --- |
 | **Direct local transfers** | Devices that can reach each other on the LAN can share files directly. A relay is optional. |
 | **Nearby discovery and invitations** | Pick a device from Nearby. If it does not appear, use a QR code, an invitation, or the destination's IP address and port. |
-| **Recipient control** | The recipient can review the file list, accept or decline the transfer, and choose one destination. A first connection via a typed address uses a code you compare on both screens. |
+| **Recipient control** | The recipient can review the file list, accept or decline the transfer, and choose one destination. Requests and remembered devices show device names; a name is marked new until you remember the device, and **Forget** removes it. A first connection via a typed address uses a code you compare on both screens. |
 | **Verified delivery** | The sender sees confirmation after the receiver verifies and saves each file. |
 | **Resume a batch** | Reopen Transfers and select **Resume**. AeroFile skips saved files and reuses verified portions of unfinished files. |
 | **Metered-network controls on Android** | Android pauses at a transfer window boundary when it detects a metered connection. You can continue or wait for an unmetered connection. |
@@ -104,7 +104,9 @@ Run `./android/build-apk.sh --pilot` to build `android/app/build/outputs/apk/pil
 
 ## Connect and retry
 
-- If Nearby stays empty, enable receiving on the destination and scan or copy its invitation. You can also type its displayed IP address and port. For a new device reached by typed address, compare the code on both screens before allowing the send.
+- If Nearby stays empty, enable receiving on the destination and scan or copy its invitation. You can also type its displayed IP address and port. For a new device reached by typed address, compare the code on both screens before allowing the send. When both devices run this version or later, the recipient learns the file names and sizes only after you confirm the codes match; an older recipient sees them while you compare.
+- Choose a remembered device to send to it again without a code. To forget one, select **Forget** in Settings on Linux, or under **Remembered devices** in Send on Android.
+- A device name is only what the other device calls itself. A send to a nearby device has no code step, so check that you expected it before accepting.
 - A LAN invitation needs a network that allows the devices to talk directly. A guest network with client isolation may require the relay.
 - Android pauses at a transfer window boundary when it detects a metered network. The user can continue on mobile data or wait for an unmetered network.
 - If AeroFile could not reach the recipient, turn receiving on there and select **Try again**, or **Choose another device**. Your files stay selected.

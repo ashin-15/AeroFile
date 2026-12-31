@@ -2,7 +2,7 @@
 
 use crate::{
     appearance::size_label,
-    engine::{Direction, Failure, Job, Phase, Transfer},
+    engine::{Device, Direction, Failure, Job, Phase, Transfer},
 };
 use std::time::Duration;
 
@@ -48,6 +48,38 @@ pub fn title(transfer: &Transfer) -> String {
         Phase::Failed(Failure::Other(_)) => "Transfer failed".into(),
     }
 }
+
+/// Grouped so two people can read it to each other.
+pub fn code(code: &str) -> String {
+    let mut grouped = String::new();
+    for (i, c) in code.chars().enumerate() {
+        if i != 0 && i % 4 == 0 {
+            grouped.push(' ');
+        }
+        grouped.push(c);
+    }
+    grouped
+}
+
+pub fn request_title(from: &Device, files: usize) -> String {
+    let plural = if files == 1 { "" } else { "s" };
+    format!("{} wants to send {files} file{plural}", from.name())
+}
+
+/// Shown while the sender compares codes, before anything about the files has arrived.
+pub fn pairing_title(from: &Device) -> String {
+    format!("{} wants to send files", from.name())
+}
+
+pub fn compare_prompt(new: bool) -> &'static str {
+    if new {
+        "New device. Check that both screens show"
+    } else {
+        "Check that both screens show"
+    }
+}
+
+pub const PAIRING_WAIT: &str = "File names appear after the sender confirms the codes match.";
 
 /// The file's name, or how many files there are.
 pub fn subject(transfer: &Transfer) -> String {

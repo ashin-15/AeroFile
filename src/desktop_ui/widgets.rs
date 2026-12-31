@@ -43,9 +43,9 @@ pub(super) fn property(ui: &mut Ui, label: &str, value: &str) {
         }
     });
 }
-pub(super) fn comparison(ui: &mut Ui, code: &str) {
-    muted(ui, "Compare on both devices");
-    ui.label(bold(code, 19.).color(FOCUS));
+pub(super) fn comparison(ui: &mut Ui, prompt: &str, code: &str) {
+    muted(ui, prompt);
+    ui.label(bold(wording::code(code), 24.).color(FOCUS));
 }
 pub(super) fn count(n: usize) -> String {
     format!("{n} file{}", if n == 1 { "" } else { "s" })

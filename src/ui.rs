@@ -2,8 +2,8 @@ use crate::{
     AppCore,
     appearance::{paint_logo, size_label},
     engine::{
-        Direction, Failure, Job, Offer, Peer, Phase, SelectedFile, Target, Transfer, invite,
-        resolve,
+        Device, Direction, Failure, Job, Offer, Peer, Phase, Remembered, SelectedFile, Target,
+        Transfer, invitation, invite, resolve_named,
     },
     platform,
     wording::{self, Tone},
@@ -64,14 +64,16 @@ impl Tab {
 struct Connection {
     address: iroh::EndpointAddr,
     label: String,
+    name: Option<String>,
     compare_code: bool,
 }
 
 struct Incoming {
+    replacement: bool,
     name: String,
     files: Vec<Offer>,
     size: u64,
-    peer: iroh::EndpointId,
+    from: Device,
     code: String,
 }
 
@@ -80,7 +82,7 @@ struct Activity {
     resumable: Vec<(String, String)>,
     code: String,
     completed: Option<PathBuf>,
-    trust_target: Option<iroh::EndpointAddr>,
+    trust_target: Option<(iroh::EndpointAddr, Option<String>)>,
     verify_sender: bool,
 }
 
@@ -99,8 +101,8 @@ pub struct App {
     connect_error: Option<String>,
     incoming_seen: bool,
     radar_started: Option<f64>,
-    remembered_routes: Vec<(String, String)>,
-    routes_refreshed: Option<Instant>,
+    remembered: Vec<Remembered>,
+    remembered_refreshed: Option<Instant>,
     remember: bool,
     recipient: Option<String>,
 }
@@ -175,8 +177,8 @@ impl App {
             connect_error: None,
             incoming_seen: false,
             radar_started: None,
-            remembered_routes: Vec::new(),
-            routes_refreshed: None,
+            remembered: Vec::new(),
+            remembered_refreshed: None,
             remember: false,
             recipient: None,
         }
@@ -186,7 +188,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let node = self.core.node.clone();
         ctx.request_repaint_after(IDLE_POLL);
-        let (peers, files, ad, request, selecting_destination, transfer) = {
+        let (peers, files, ad, request, pairing, selecting_destination, transfer) = {
             let mut v = node.view.lock().unwrap();
             if let Some(link) = v.pasted.take() {
                 self.draft = link;
@@ -202,12 +204,16 @@ impl eframe::App for App {
                 v.files.clone(),
                 v.advertisement.clone(),
                 v.request.as_ref().map(|r| Incoming {
+                    replacement: r.replacement,
                     name: r.offer.name.clone(),
                     files: r.files.clone(),
                     size: r.offer.size,
-                    peer: r.peer,
+                    from: r.from.clone(),
                     code: r.code.clone(),
                 }),
+                v.pairing
+                    .as_ref()
+                    .map(|p| (p.device.clone(), p.code.clone())),
                 v.selecting_destination,
                 Activity {
                     current: v.transfer.clone(),
@@ -226,10 +232,11 @@ impl eframe::App for App {
                 .map(|path| (path.clone(), node.received_name(path)));
         }
         self.poll_connection();
-        if request.is_some() && !self.incoming_seen {
+        let incoming = request.is_some() || pairing.is_some();
+        if incoming && !self.incoming_seen {
             self.tab = Tab::Receive;
         }
-        self.incoming_seen = request.is_some();
+        self.incoming_seen = incoming;
         if request.is_none() {
             self.remember = false;
         }
@@ -266,8 +273,7 @@ impl eframe::App for App {
                 ui.columns(Tab::ALL.len(), |columns| {
                     for (tab, ui) in Tab::ALL.into_iter().zip(columns) {
                         let selected = self.tab == tab;
-                        if nav_button(ui, tab, selected, tab == Tab::Receive && request.is_some())
-                            .clicked()
+                        if nav_button(ui, tab, selected, tab == Tab::Receive && incoming).clicked()
                         {
                             self.tab = tab;
                             self.connect_from_send = false;
@@ -299,12 +305,13 @@ impl eframe::App for App {
                         && (self.resolved.is_some() || !self.target.is_empty());
                     let send = primary_button(ui, label, enabled);
                     if send.clicked() {
-                        let (target, verify) = match &self.resolved {
+                        let (target, verify, name) = match &self.resolved {
                             Some(connection) => (
                                 Target::Address(connection.address.clone()),
                                 connection.compare_code,
+                                connection.name.clone(),
                             ),
-                            None => (Target::Route(self.target.clone()), false),
+                            None => (Target::Route(self.target.clone()), false, None),
                         };
                         let job = Job::Send {
                             target,
@@ -312,6 +319,7 @@ impl eframe::App for App {
                                 .recipient
                                 .clone()
                                 .unwrap_or_else(|| "the recipient".into()),
+                            name,
                             paths: files.iter().map(|file| file.path.clone()).collect(),
                             verify,
                         };
@@ -325,11 +333,11 @@ impl eframe::App for App {
         }
         if self.tab == Tab::Send
             && self
-                .routes_refreshed
+                .remembered_refreshed
                 .is_none_or(|last| last.elapsed() >= IDLE_POLL)
         {
-            self.remembered_routes = node.remembered_routes().unwrap_or_default();
-            self.routes_refreshed = Some(Instant::now());
+            self.remembered = node.remembered().unwrap_or_default();
+            self.remembered_refreshed = Some(Instant::now());
         }
 
         egui::CentralPanel::default()
@@ -360,6 +368,9 @@ impl eframe::App for App {
                             }
                             Tab::Connect => self.connect_page(ui),
                             Tab::Receive => {
+                                if let Some((from, code)) = pairing {
+                                    self.pairing_card(ui, &from, &code);
+                                }
                                 if let Some(request) = request {
                                     self.incoming_card(ui, request, selecting_destination);
                                 }
@@ -445,20 +456,42 @@ impl App {
                     self.resolving = None;
                 }
             }
-            if !self.remembered_routes.is_empty() {
+            if !self.remembered.is_empty() {
+                let mut forgotten = None;
                 ui.collapsing("Remembered devices", |ui| {
-                    for (id, route) in &self.remembered_routes {
-                        let label = format!("Device {}", &id[..12]);
-                        if peer_button(ui, self.resolved.is_none() && self.target == *route, &label)
-                            .clicked()
-                        {
-                            self.resolved = None;
-                            self.target = route.clone();
-                            self.recipient = Some(label);
-                            self.resolving = None;
-                        }
+                    for device in &self.remembered {
+                        ui.push_id(&device.id, |ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Forget").clicked() {
+                                        forgotten = Some(device.clone());
+                                    }
+                                    // A device that only ever sent here cannot be sent to.
+                                    let Some(route) = &device.route else {
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(egui::Label::new(&device.label).truncate());
+                                            },
+                                        );
+                                        return;
+                                    };
+                                    let selected = self.resolved.is_none() && self.target == *route;
+                                    if peer_button(ui, selected, &device.label).clicked() {
+                                        self.resolved = None;
+                                        self.target = route.clone();
+                                        self.recipient = Some(device.label.clone());
+                                        self.resolving = None;
+                                    }
+                                },
+                            );
+                        });
                     }
                 });
+                if let Some(device) = forgotten {
+                    self.forget(&device);
+                }
             }
 
             if full_button(ui, "Connect manually").clicked() {
@@ -468,28 +501,69 @@ impl App {
         });
     }
 
+    fn forget(&mut self, device: &Remembered) {
+        let node = self.core.node.clone();
+        if let Err(error) = node.forget(&device.id) {
+            platform::report_error(&node, error.to_string());
+            return;
+        }
+        self.remembered.retain(|other| other.id != device.id);
+        let chosen = match &self.resolved {
+            Some(connection) => connection.address.id.to_string() == device.id,
+            None => device.route.as_deref() == Some(self.target.as_str()),
+        };
+        if chosen {
+            self.forget_recipient();
+        }
+    }
+
+    fn pairing_card(&mut self, ui: &mut egui::Ui, from: &Device, code: &str) {
+        let node = self.core.node.clone();
+        card(ui, |ui| {
+            ui.label(bold(wording::pairing_title(from), 17.));
+            ui.separator();
+            comparison(ui, wording::compare_prompt(from.new), code);
+            secondary(ui, wording::PAIRING_WAIT);
+            if full_button(ui, "Decline").clicked()
+                && let Some(current) = {
+                    let mut view = node.view.lock().unwrap();
+                    view.pairing.take_if(|pairing| pairing.code == code)
+                }
+            {
+                let _ = current.decline.send(());
+            }
+        });
+    }
+
     fn incoming_card(&mut self, ui: &mut egui::Ui, request: Incoming, selecting_destination: bool) {
         let node = self.core.node.clone();
         let Incoming {
+            replacement,
             name,
             files,
             size,
-            peer,
+            from,
             code,
         } = request;
         card(ui, |ui| {
-            ui.label(bold("Incoming request", 14.));
-            ui.label(bold(&name, 17.));
-            for file in &files {
-                secondary(ui, format!("{} · {}", file.name, size_label(file.size)));
+            ui.label(bold(wording::request_title(&from, files.len().max(1)), 17.));
+            if files.is_empty() {
+                file_size_row(ui, &name, size);
+            } else {
+                if replacement {
+                    ui.colored_label(AMBER, &name);
+                }
+                for file in &files {
+                    file_size_row(ui, &file.name, file.size);
+                }
             }
-            secondary(
-                ui,
-                format!("{} · From {}", size_label(size), &peer.to_string()[..12]),
-            );
-            if !node.trusted(peer) {
-                ui.label(format!("Compare on both devices: {code}"));
-                ui.checkbox(&mut self.remember, "Codes match. Remember device.");
+            secondary(ui, format!("{} in total", size_label(size)));
+            ui.separator();
+            if node.trusted(from.id) {
+                ui.colored_label(GREEN, "Remembered device");
+            } else {
+                comparison(ui, wording::compare_prompt(true), &code);
+                ui.checkbox(&mut self.remember, "Codes match, remember it");
             }
             ui.columns(2, |columns| {
                 let decline = columns[0]
@@ -504,7 +578,7 @@ impl App {
                 }
                 if accept.clicked() {
                     if self.remember
-                        && let Err(error) = node.remember(peer)
+                        && let Err(error) = node.remember(&from)
                     {
                         platform::report_error(&node, error.to_string());
                         return;
@@ -540,7 +614,7 @@ impl App {
             return;
         }
         let address = platform::pairing_addr(&node);
-        let invitation = invite(&address);
+        let invitation = invitation(&address, node.own_name().as_deref());
         if self
             .invitation_qr
             .as_ref()
@@ -670,7 +744,7 @@ impl App {
         }
         if !transfer.phase.ended() {
             if !activity.code.is_empty() {
-                ui.label(format!("Compare on both devices   {}", activity.code));
+                comparison(ui, "Compare on both devices", &activity.code);
                 if activity.verify_sender {
                     ui.horizontal_wrapped(|ui| {
                         for (label, confirmed) in [("Codes match", true), ("Cancel", false)] {
@@ -681,10 +755,10 @@ impl App {
                             }
                         }
                     });
-                } else if let Some(target) = &activity.trust_target
+                } else if let Some((target, name)) = &activity.trust_target
                     && !node.trusted(target.id)
                     && ui.button("Codes match · remember this device").clicked()
-                    && let Err(error) = node.remember_route(target)
+                    && let Err(error) = node.remember_route(target, name.as_deref())
                 {
                     platform::report_error(&node, error.to_string());
                 }
@@ -763,17 +837,16 @@ impl App {
                 let input = self.draft.trim().to_owned();
                 self.connect_error = None;
                 self.resolving = Some(receiver);
+                let node = node.clone();
                 self.core.rt.spawn(async move {
-                    let result = resolve(&input).await.map(|address| {
+                    let result = resolve_named(&input).await.map(|(address, claimed)| {
                         let compare_code = input.parse::<SocketAddr>().is_ok();
-                        let label = if compare_code {
-                            input
-                        } else {
-                            format!("Device {}", &address.id.to_string()[..12])
-                        };
+                        let typed = compare_code.then_some(input.as_str());
+                        let (label, name) = node.connection(address.id, claimed.as_deref(), typed);
                         Connection {
                             address,
                             label,
+                            name,
                             compare_code,
                         }
                     });
@@ -826,6 +899,23 @@ fn bold(label: impl Into<String>, size: f32) -> RichText {
 
 fn secondary(ui: &mut egui::Ui, label: impl Into<String>) {
     ui.label(RichText::new(label).color(MUTED).size(13.));
+}
+
+fn comparison(ui: &mut egui::Ui, prompt: &str, code: &str) {
+    secondary(ui, prompt);
+    ui.label(bold(wording::code(code), 24.).color(CYAN));
+}
+
+fn file_size_row(ui: &mut egui::Ui, name: &str, size: u64) {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            secondary(ui, size_label(size));
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(name).truncate())
+                    .on_hover_text(name);
+            });
+        });
+    });
 }
 
 fn nav_button(ui: &mut egui::Ui, tab: Tab, selected: bool, pending: bool) -> egui::Response {
