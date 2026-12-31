@@ -237,7 +237,11 @@ impl Engine {
         // Earlier versions kept every single receive here and never removed any. Recorded so it
         // runs until it succeeds once: the folder is the person's to save into afterwards.
         let layout: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if layout == 0 && batch::remove_store(&root.join("incoming")).is_ok() {
+        if layout == 0
+            && batch::remove_shared_store(&root.join("incoming"), &batch::recorded(&db)?)
+                .await
+                .is_ok()
+        {
             db.pragma_update(None, "user_version", 1)?;
         }
         let node = Arc::new(Self {
@@ -447,8 +451,17 @@ impl Engine {
         self.expire_batches()?;
         // Named by content, so sending the same file again finds the verified ranges.
         let cache = self.root.join(batch::SINGLE_CACHE).join(hash.to_string());
+        ensure!(
+            !batch::linked_store(&cache) && !batch::linked(&self.root.join(batch::SINGLE_CACHE)),
+            "AeroFile's private storage is linked elsewhere"
+        );
         let incoming = FsStore::load(&cache).await?;
-        tokio::fs::write(cache.join("last-attempt"), []).await?;
+        // Appending writes nothing over a file that is already there.
+        std::fs::File::options()
+            .append(true)
+            .create(true)
+            .open(cache.join("last-attempt"))?
+            .set_modified(std::time::SystemTime::now())?;
         let result = self
             .download(&conn, &incoming, peer, hash, size, path)
             .await;
@@ -457,7 +470,9 @@ impl Engine {
         // The receipt is recorded, so nothing reads this copy again. It must not fail a saved
         // transfer: whatever cannot be removed now is left to expiry.
         let _ = shutdown;
-        let _ = batch::remove_single(&cache);
+        if let Ok(saved) = batch::recorded(&self.db.lock().unwrap()) {
+            let _ = batch::remove_single(&cache, &saved);
+        }
         reply.write_all(b"saved").await?;
         reply.finish()?;
         conn.closed().await;

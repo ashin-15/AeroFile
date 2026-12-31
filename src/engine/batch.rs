@@ -76,50 +76,90 @@ pub(super) fn initialize(db: &Database) -> Result<()> {
     Ok(())
 }
 
-/// Removes what a blob store wrote in `dir`, then the folder if nothing else is in it. Never
-/// recursive: a person can save into any writable folder, these included.
-pub(super) fn remove_store(dir: &Path) -> std::io::Result<()> {
-    let gone = |result: std::io::Result<()>| match result {
+/// A link here would lead a write or a removal outside private storage.
+pub(super) fn linked(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_symlink())
+}
+
+pub(super) fn linked_store(dir: &Path) -> bool {
+    linked(dir)
+        || ["data", "temp", "blobs.db"]
+            .iter()
+            .any(|name| linked(&dir.join(name)))
+}
+
+/// Every file a transfer was saved to. A person can save into any writable folder, private
+/// storage included, so cleanup never removes one of these.
+pub(super) fn recorded(db: &Database) -> Result<HashSet<PathBuf>> {
+    let mut query = db.prepare("SELECT path FROM receipts")?;
+    let paths = query
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(paths
+        .iter()
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .collect())
+}
+
+fn remove_private(path: &Path, saved: &HashSet<PathBuf>) -> std::io::Result<()> {
+    if std::fs::canonicalize(path).is_ok_and(|path| saved.contains(&path)) {
+        return Ok(());
+    }
+    match std::fs::remove_file(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         result => result,
-    };
-    // The store names these by hash or random ID, in hex.
-    for (name, kinds) in [
-        ("data", &["data", "obao4", "sizes4", "bitfield"][..]),
-        ("temp", &["temp"][..]),
-    ] {
-        let folder = dir.join(name);
-        let entries = match std::fs::read_dir(&folder) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let path = entry?.path();
-            let owned = path
-                .extension()
-                .is_some_and(|extension| kinds.iter().any(|kind| extension == *kind))
-                && path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .is_some_and(|stem| {
-                        stem.len() >= 32 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    });
-            if owned {
-                gone(std::fs::remove_file(path))?;
-            }
+    }
+}
+
+/// Removes the files the blob store in `dir` keeps for `hashes`, then each folder nothing else
+/// is in. Never recursive: whatever the store did not write stays.
+fn remove_store(dir: &Path, hashes: &[Hash], saved: &HashSet<PathBuf>) -> std::io::Result<()> {
+    if linked_store(dir) {
+        return Err(std::io::Error::other("Not removing a linked store"));
+    }
+    let data = dir.join("data");
+    for hash in hashes {
+        for kind in ["data", "obao4", "sizes4", "bitfield"] {
+            remove_private(&data.join(format!("{}.{kind}", hash.to_hex())), saved)?;
         }
+    }
+    remove_private(&dir.join("blobs.db"), saved)?;
+    for folder in [data, dir.join("temp"), dir.to_owned()] {
         let _ = std::fs::remove_dir(folder);
     }
-    gone(std::fs::remove_file(dir.join("blobs.db")))?;
-    let _ = std::fs::remove_dir(dir);
     Ok(())
 }
 
-pub(super) fn remove_single(dir: &Path) -> std::io::Result<()> {
-    // A marker that is already gone is not a reason to keep the store.
-    let _ = std::fs::remove_file(dir.join("last-attempt"));
-    remove_store(dir)
+/// A single receive's store is named by the only hash it holds. Anything else is not ours.
+pub(super) fn remove_single(dir: &Path, saved: &HashSet<PathBuf>) -> std::io::Result<()> {
+    let name = dir.file_name().and_then(|name| name.to_str());
+    let Some(hash) = name.and_then(|name| {
+        name.parse::<Hash>()
+            .ok()
+            .filter(|hash| hash.to_hex() == name)
+    }) else {
+        return Ok(());
+    };
+    if linked_store(dir) {
+        return Err(std::io::Error::other("Not removing a linked store"));
+    }
+    remove_private(&dir.join("last-attempt"), saved)?;
+    remove_store(dir, &[hash], saved)
+}
+
+/// The store earlier versions shared between single receives. It lists what it holds.
+pub(super) async fn remove_shared_store(dir: &Path, saved: &HashSet<PathBuf>) -> Result<()> {
+    ensure!(!linked_store(dir), "Not removing a linked store");
+    let hashes = if dir.join("blobs.db").is_file() {
+        let store = FsStore::load(dir).await?;
+        let hashes = store.blobs().list().hashes().await;
+        store.shutdown().await?;
+        hashes?
+    } else {
+        Vec::new()
+    };
+    Ok(remove_store(dir, &hashes, saved)?)
 }
 
 impl View {
@@ -422,6 +462,10 @@ impl Engine {
     }
 
     fn clean_batch_cache(&self, name: &str) -> Result<()> {
+        if linked(&self.root.join(name)) {
+            return Ok(());
+        }
+        let saved = recorded(&self.db.lock().unwrap())?;
         let dirs = match std::fs::read_dir(self.root.join(name)) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -454,7 +498,7 @@ impl Engine {
                     }
                 }
                 let _ = if name == SINGLE_CACHE {
-                    remove_single(&entry.path())
+                    remove_single(&entry.path(), &saved)
                 } else {
                     std::fs::remove_dir_all(entry.path())
                 };
@@ -952,8 +996,29 @@ async fn read_response(stream: &mut iroh::endpoint::RecvStream) -> Result<Respon
 mod tests {
     use super::*;
 
+    // The engine needs one number for UDP and TCP. Port 0 lets UDP choose it, which can be one
+    // TCP already holds, and only that collision is worth another draw.
     async fn endpoint(root: PathBuf) -> Result<Arc<Engine>> {
-        Engine::start_configured(root, Default::default(), RelayMode::Disabled, Some(0)).await
+        let mut draws_left = 8;
+        loop {
+            let started = Engine::start_configured(
+                root.clone(),
+                Default::default(),
+                RelayMode::Disabled,
+                Some(0),
+            )
+            .await;
+            draws_left -= 1;
+            match started {
+                Err(error)
+                    if draws_left > 0
+                        && error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse) => {
+                }
+                started => return started,
+            }
+        }
     }
 
     async fn pending_request(receiver: &Engine) -> Result<Request> {
@@ -1283,28 +1348,43 @@ mod tests {
         Ok(())
     }
 
-    // Intent (approved plan, piece 2): the old shared store is removed once, and no saved file
-    // is lost with it, wherever the person saved it.
+    // The old shared store is removed once, and no saved file is lost with it, wherever the
+    // person saved it and whatever they named it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn old_shared_store_is_removed_once_without_saved_files() -> Result<()> {
         let root = tempfile::tempdir()?;
         let state = root.path().join("receiver");
         let old = state.join("incoming");
         std::fs::create_dir_all(&old)?;
-        let source = root.path().join("received");
-        std::fs::write(&source, vec![7; 100_000])?;
+        let [large, small] = [("large", 100_000), ("small", 8)].map(|(name, size)| {
+            let path = root.path().join(name);
+            std::fs::write(&path, vec![7; size]).map(|()| path)
+        });
         let store = FsStore::load(&old).await?;
-        store.add_path(&source).await?;
+        let large = store.add_path(large?).await?.hash;
+        // Small content stays in the database, so these names are free to save under.
+        let small = store.add_path(small?).await?.hash;
         store.shutdown().await?;
-        std::fs::write(old.join("data/notes.txt"), b"saved by the person")?;
+        let owned = old.join("data").join(format!("{}.data", large.to_hex()));
+        assert!(owned.is_file());
+        let received = old.join("data").join(format!("{}.data", small.to_hex()));
+        let similar = old.join("data").join(format!("{}.data", "a".repeat(32)));
+        for path in [&received, &similar] {
+            std::fs::write(path, b"saved by the person")?;
+        }
+        let db = Database::open(state.join("aerofile.db"))?;
+        db.execute_batch(
+            "CREATE TABLE receipts (id INTEGER PRIMARY KEY, peer TEXT, name TEXT, hash TEXT, path TEXT);",
+        )?;
+        db.execute("INSERT INTO receipts(path) VALUES(?)", [received.to_str()])?;
+        drop(db);
 
         let receiver = endpoint(state.clone()).await?;
+        assert!(!owned.exists());
         assert!(!old.join("blobs.db").exists());
-        assert_eq!(std::fs::read_dir(old.join("data"))?.count(), 1);
-        assert_eq!(
-            std::fs::read(old.join("data/notes.txt"))?,
-            b"saved by the person"
-        );
+        for path in [&received, &similar] {
+            assert_eq!(std::fs::read(path)?, b"saved by the person");
+        }
         receiver.ep.close().await;
         drop(receiver);
 
@@ -1315,7 +1395,101 @@ mod tests {
         Ok(())
     }
 
-    // Intent (approved plan, piece 2): a single receive leaves no private copy once saved, an
+    // Cleanup leaves what it did not write: folders that are not a receive's store, saved files,
+    // and anything reached through a link.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cleanup_stays_inside_its_own_stores() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("receiver");
+        let outside = root.path().join("outside");
+        let singles = state.join(SINGLE_CACHE);
+        let source = root.path().join("source");
+        std::fs::write(&source, vec![3; 100_000])?;
+        let [linked_root, linked_data, holds_saved, sent] =
+            [&b"root"[..], b"data", b"saved", &std::fs::read(&source)?]
+                .map(|content| Hash::new(content).to_hex());
+
+        // The shared store's data folder has been moved elsewhere and linked back.
+        let old = state.join("incoming");
+        let store = FsStore::load(&old).await?;
+        let shared = store.add_path(&source).await?.hash.to_hex();
+        store.shutdown().await?;
+        std::fs::create_dir_all(&outside)?;
+        std::fs::rename(old.join("data"), outside.join("shared"))?;
+        std::os::unix::fs::symlink(outside.join("shared"), old.join("data"))?;
+
+        let mine = singles.join("mine");
+        let through_data = singles.join(&linked_data);
+        let saved_in = singles.join(&holds_saved).join("data");
+        for folder in [&mine, &through_data, &saved_in] {
+            std::fs::create_dir_all(folder)?;
+        }
+        std::os::unix::fs::symlink(&outside, singles.join(&linked_root))?;
+        std::os::unix::fs::symlink(&outside, through_data.join("data"))?;
+        std::os::unix::fs::symlink(&outside, singles.join(&sent))?;
+        let saved = saved_in.join(format!("{holds_saved}.sizes4"));
+        let kept = [
+            mine.join("blobs.db"),
+            mine.join("last-attempt"),
+            saved.clone(),
+            outside.join("blobs.db"),
+            outside.join("last-attempt"),
+            outside.join(format!("{linked_data}.data")),
+            outside.join("shared").join(format!("{shared}.data")),
+        ];
+        for path in &kept[..6] {
+            std::fs::write(path, b"not ours")?;
+        }
+        let contents = kept
+            .iter()
+            .map(std::fs::read)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        for folder in [&mine, &through_data, &singles.join(&holds_saved), &outside] {
+            std::fs::write(folder.join("last-attempt"), b"not ours")?;
+            std::fs::File::options()
+                .write(true)
+                .open(folder.join("last-attempt"))?
+                .set_modified(SystemTime::UNIX_EPOCH)?;
+        }
+        let db = Database::open(state.join("aerofile.db"))?;
+        db.execute_batch(
+            "CREATE TABLE receipts (id INTEGER PRIMARY KEY, peer TEXT, name TEXT, hash TEXT, path TEXT);",
+        )?;
+        db.execute("INSERT INTO receipts(path) VALUES(?)", [saved.to_str()])?;
+        drop(db);
+
+        let sender = endpoint(root.path().join("sender")).await?;
+        let receiver = endpoint(state).await?;
+        receiver.receiving.store(true, Ordering::Release);
+        let target = root.path().join("target");
+        let refused = send_one(&sender, &receiver, &source, &target, None).await;
+        assert_eq!(refused?.0, None);
+        assert!(!target.exists());
+        for (path, content) in kept.iter().zip(contents) {
+            assert_eq!(std::fs::read(path)?, content, "{}", path.display());
+        }
+        tokio::join!(sender.ep.close(), receiver.ep.close());
+
+        // The whole folder of single stores is a link.
+        let elsewhere = root.path().join("elsewhere");
+        let expired = elsewhere.join(&linked_root);
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&expired)?;
+        std::fs::create_dir_all(&other)?;
+        std::os::unix::fs::symlink(&elsewhere, other.join(SINGLE_CACHE))?;
+        std::fs::write(expired.join("blobs.db"), b"not ours")?;
+        std::fs::write(expired.join("last-attempt"), b"not ours")?;
+        std::fs::File::options()
+            .write(true)
+            .open(expired.join("last-attempt"))?
+            .set_modified(SystemTime::UNIX_EPOCH)?;
+        let receiver = endpoint(other).await?;
+        assert_eq!(std::fs::read(expired.join("blobs.db"))?, b"not ours");
+        receiver.ep.close().await;
+        Ok(())
+    }
+
+    // A single receive leaves no private copy once saved, an
     // unfinished one resumes and expires after seven days, and the sender's file is kept.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn single_receive_keeps_a_private_copy_only_while_unfinished() -> Result<()> {
