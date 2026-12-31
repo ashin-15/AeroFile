@@ -145,6 +145,13 @@ impl Engine {
         self.identify(peer.addr.id, Some(&peer.name)).label()
     }
 
+    /// A selected nearby device's label once `forgotten` is gone. Discovery may no longer list it,
+    /// so this goes by ID; `None` keeps the shown label, which nothing better can replace.
+    pub fn label_after_forget(&self, selected: EndpointId, forgotten: &str) -> Option<String> {
+        let device = self.identify(selected, None);
+        (selected.to_string() == forgotten || device.name.is_some()).then(|| device.label())
+    }
+
     /// The recipient shown after an invitation or address is looked up, and the name to keep.
     pub fn connection(
         &self,

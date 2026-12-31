@@ -726,17 +726,10 @@ impl App {
             Some(Recipient::Manual { addr, .. }) => addr.id.to_string() == device.id,
             _ => false,
         };
-        if let Some(Recipient::Nearby(addr)) = &self.recipient {
-            let view = node.view.lock().unwrap();
-            let peer = view
-                .nearby
-                .values()
-                .find(|peer| peer.addr.id == addr.id)
-                .cloned();
-            drop(view);
-            if let Some(peer) = peer {
-                self.selected_name = node.nearby_label(&peer);
-            }
+        if let Some(Recipient::Nearby(addr)) = &self.recipient
+            && let Some(label) = node.label_after_forget(addr.id, &device.id)
+        {
+            self.selected_name = label;
         }
         if chosen {
             self.recipient = None;

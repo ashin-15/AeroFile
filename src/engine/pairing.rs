@@ -399,6 +399,30 @@ mod tests {
         let mut wanted = ids.map(|id| format!("Pixel 9 ({id})"));
         wanted.sort();
         assert_eq!(labels, wanted);
+
+        // Forget while the selected device is no longer advertising: its name goes with it.
+        node.forget(&first.to_string())?;
+        assert_eq!(
+            node.label_after_forget(first, &first.to_string()),
+            Some(format!("Device {}", &first.to_string()[..12]))
+        );
+        // Another selection keeps its stored name, now without a namesake.
+        assert_eq!(
+            node.label_after_forget(second, &first.to_string())
+                .as_deref(),
+            Some("Pixel 9")
+        );
+        // Back on the network under a new route, the forgotten one is marked again.
+        node.view
+            .lock()
+            .unwrap()
+            .nearby
+            .insert("pixel".into(), nearby(first));
+        assert_eq!(
+            node.label_after_forget(first, &first.to_string())
+                .as_deref(),
+            Some("Pixel 9 (new)")
+        );
         Ok(())
     }
 

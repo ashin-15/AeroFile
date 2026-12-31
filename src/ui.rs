@@ -89,8 +89,8 @@ struct Activity {
 pub struct App {
     core: Arc<AppCore>,
     target: String,
-    /// `target` came from the remembered list, not from discovery.
-    target_remembered: bool,
+    /// The device `target` reaches when discovery supplied it; unset for a remembered one.
+    target_nearby: Option<iroh::EndpointId>,
     invitation_qr: Option<(String, qrcode::QrCode)>,
     device_name: Option<String>,
     completed_file: Option<(PathBuf, Option<String>)>,
@@ -167,7 +167,7 @@ impl App {
         Self {
             core,
             target: String::new(),
-            target_remembered: false,
+            target_nearby: None,
             invitation_qr: None,
             device_name: platform::device_name(),
             completed_file: None,
@@ -317,7 +317,7 @@ impl eframe::App for App {
                             // A remembered device skips the codes only while it stays remembered.
                             None => (
                                 Target::Route(self.target.clone()),
-                                self.target_remembered,
+                                self.target_nearby.is_none(),
                                 None,
                             ),
                         };
@@ -457,7 +457,7 @@ impl App {
                 {
                     self.resolved = None;
                     self.target = token;
-                    self.target_remembered = false;
+                    self.target_nearby = Some(peer.addr.id);
                     self.recipient = Some(label);
                     self.resolving = None;
                 }
@@ -490,7 +490,7 @@ impl App {
                                         if peer_button(ui, selected, &device.label).clicked() {
                                             self.resolved = None;
                                             self.target = route.clone();
-                                            self.target_remembered = true;
+                                            self.target_nearby = None;
                                             self.recipient = Some(device.label.clone());
                                             self.resolving = None;
                                         }
@@ -521,22 +521,19 @@ impl App {
         self.remembered.retain(|other| other.id != device.id);
         let chosen = match &self.resolved {
             Some(connection) => connection.address.id.to_string() == device.id,
-            None => self.target_remembered && device.route.as_deref() == Some(self.target.as_str()),
+            None => {
+                self.target_nearby.is_none()
+                    && device.route.as_deref() == Some(self.target.as_str())
+            }
         };
         if chosen {
             self.forget_recipient();
-        } else if self.resolved.is_none() && !self.target_remembered {
+        } else if self.resolved.is_none()
+            && let Some(id) = self.target_nearby
+            && let Some(label) = node.label_after_forget(id, &device.id)
+        {
             // A nearby selection stays, but its name is no longer a confirmed one.
-            let view = node.view.lock().unwrap();
-            let peer = view
-                .nearby
-                .values()
-                .find(|peer| invite(&peer.addr) == self.target)
-                .cloned();
-            drop(view);
-            if let Some(peer) = peer {
-                self.recipient = Some(node.nearby_label(&peer));
-            }
+            self.recipient = Some(label);
         }
     }
 
