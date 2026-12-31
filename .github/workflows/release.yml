@@ -81,7 +81,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libwayland-dev libxkbcommon-dev desktop-file-utils xvfb
+          sudo apt-get install --no-install-recommends -y libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 libgl1-mesa-dri libegl1 desktop-file-utils xvfb
       - name: Run Rust checks
         env:
           AEROFILE_RELAY: ""
