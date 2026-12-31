@@ -1,116 +1,9 @@
 use super::*;
+use crate::{
+    engine::{Direction, Failure, Phase},
+    wording::Tone,
+};
 
-pub(super) struct Details {
-    peer: String,
-    sent_paths: Vec<PathBuf>,
-    files: Vec<(String, u64)>,
-}
-impl Details {
-    pub(super) fn outgoing(name: &str, files: &[SelectedFile]) -> Self {
-        Self {
-            peer: format!("To {name}"),
-            sent_paths: files.iter().map(|f| f.path.clone()).collect(),
-            files: files
-                .iter()
-                .map(|f| {
-                    (
-                        f.path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                        f.size,
-                    )
-                })
-                .collect(),
-        }
-    }
-    // Resumed receives can skip the request entirely. An incoming batch notice
-    // identifies neither peer nor manifest, so it cannot reuse a prior snapshot.
-    pub(super) fn belongs_to(&self, notice: &str, sending: bool) -> bool {
-        if self.sent_paths.is_empty() {
-            return matches!(
-                notice,
-                "Choosing a save location" | "You declined the request"
-            ) || (self.files.len() == 1
-                && matches!(notice, "Receiving" | "Received and verified"));
-        }
-        if verified(notice) {
-            return if self.sent_paths.len() == 1 {
-                notice == "Recipient saved and verified the file"
-            } else {
-                notice
-                    == format!(
-                        "Recipient saved and verified all {} files",
-                        self.sent_paths.len()
-                    )
-            };
-        }
-        sending
-            || matches!(
-                notice,
-                "Recipient declined" | "Recipient declined the batch"
-            )
-    }
-
-    pub(super) fn incoming(request: &Incoming) -> Self {
-        Self {
-            sent_paths: Vec::new(),
-            peer: format!("From {}", &request.peer.to_string()[..12]),
-            files: if request.files.is_empty() {
-                vec![(request.name.clone(), request.size)]
-            } else {
-                request
-                    .files
-                    .iter()
-                    .map(|f| (f.name.clone(), f.size))
-                    .collect()
-            },
-        }
-    }
-}
-
-// The engine reports confirmations as notices. Never interpret a byte sample or
-// a filename embedded in an activity message as a receipt.
-fn verified(notice: &str) -> bool {
-    matches!(
-        notice,
-        "Received and verified" | "Recipient saved and verified the file"
-    ) || [
-        "Received and verified all ",
-        "Recipient saved and verified all ",
-    ]
-    .iter()
-    .any(|prefix| {
-        notice
-            .strip_prefix(prefix)
-            .and_then(|s| s.strip_suffix(" files"))
-            .and_then(|s| s.parse::<usize>().ok())
-            .is_some_and(|n| n >= 2)
-    })
-}
-fn status(
-    notice: &str,
-    progress: Option<(u64, u64)>,
-    busy: bool,
-) -> (&'static str, Color32, &'static str) {
-    if verified(notice) {
-        ("Saved and verified", GREEN, "\u{f00c}")
-    } else if matches!(
-        notice,
-        "Recipient declined" | "Recipient declined the batch" | "You declined the request"
-    ) {
-        ("Transfer declined", AMBER, "\u{f00d}")
-    } else if busy && progress.is_some_and(|(done, total)| done == total) {
-        ("Waiting for confirmation", FOCUS, "\u{f132}")
-    } else if busy && notice.starts_with("Waiting for recipient") {
-        ("Waiting for approval", FOCUS, "\u{f017}")
-    } else if busy {
-        ("Transfer in progress", FOCUS, Page::Transfers.icon())
-    } else {
-        ("Transfer interrupted", AMBER, "\u{f04c}")
-    }
-}
 impl App {
     pub(super) fn transfers_page(
         &mut self,
@@ -130,98 +23,15 @@ impl App {
             }
             return;
         }
-        if state.notice.is_empty() && !state.busy && state.resumable.is_empty() {
+        if state.transfer.is_none() && state.resumable.is_empty() {
             if empty(ui, Page::Transfers, "No active transfer", "", "Send files") {
                 self.page = Page::Send;
             }
         } else {
-            if !state.notice.is_empty() || state.busy {
-                let (title, color, icon) = if state.verify_sender {
-                    ("Compare codes", FOCUS, "\u{f132}")
-                } else {
-                    status(&state.notice, state.progress, state.busy)
-                };
-                ui.horizontal(|ui| {
-                    badge(ui, icon, color);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.;
-                        ui.label(bold(title, 18.).color(color));
-                        if let Some(details) = &self.activity {
-                            muted(
-                                ui,
-                                format!("{} · {}", count(details.files.len()), details.peer),
-                            );
-                        }
-                    });
-                });
-                if let Some((done, total)) = state.progress {
-                    let pct = (u128::from(done) * 100 / u128::from(total.max(1))).min(100);
-                    muted(
-                        ui,
-                        format!("{} / {} · {pct}%", size_label(done), size_label(total)),
-                    );
-                    ui.add(
-                        egui::ProgressBar::new(pct as f32 / 100.)
-                            .desired_height(7.)
-                            .fill(if color == GREEN { GREEN } else { PRIMARY }),
-                    );
-                }
-                if !state.verify_sender {
-                    muted(ui, &state.notice);
-                }
-                self.pairing(ui, state, node);
-                if !state.busy && !self.choosing() {
-                    if verified(&state.notice) {
-                        if ui.add(primary("Send more files")).activated(ui) {
-                            if let Some(details) = &self.activity
-                                && !details.sent_paths.is_empty()
-                                && details.belongs_to(&state.notice, false)
-                            {
-                                let mut view = node.view.lock().unwrap();
-                                if view.notice == state.notice
-                                    && view.files.iter().map(|f| &f.path).eq(&details.sent_paths)
-                                {
-                                    view.files.clear();
-                                    view.selection_notice.clear();
-                                    self.recipient = None;
-                                }
-                                self.activity = None;
-                            }
-                            self.step = Step::Files;
-                            self.page = Page::Send;
-                        }
-                    } else if ui.add(link("Back to Send")).activated(ui) {
-                        self.page = Page::Send;
-                    }
-                }
+            if let Some(transfer) = &state.transfer {
+                self.current(ui, state, node, transfer);
             }
-            if !state.resumable.is_empty() && !state.busy && !self.choosing() {
-                ui.separator();
-                heading(ui, "Interrupted batches");
-                muted(ui, "Enable receiving on the other device before resuming.");
-                for (id, label) in &state.resumable {
-                    ui.add(egui::Label::new(label).wrap());
-                    ui.horizontal(|ui| {
-                        let resume = ui.add(primary("Resume")).activated(ui);
-                        if ui.button("Discard").activated(ui) || resume {
-                            self.activity = None;
-                            let id = id.clone();
-                            let node = node.clone();
-                            node.note(if resume { "Preparing to send" } else { "" });
-                            self.sending = Some(self.core.rt.spawn(async move {
-                                let result = if resume {
-                                    node.resume_batch(id).await
-                                } else {
-                                    node.discard_batch(&id)
-                                };
-                                if let Err(error) = result {
-                                    node.note(format!("{error:#}"));
-                                }
-                            }));
-                        }
-                    });
-                }
-            }
+            self.interrupted(ui, state, node);
         }
         if let Some(path) = &state.completed {
             ui.separator();
@@ -246,14 +56,167 @@ impl App {
                 ui.colored_label(RED, error);
             }
         }
-        if let Some(details) = &self.activity {
-            for (name, size) in &details.files {
-                file_row(ui, name, *size, false);
+        if let Some(transfer) = &state.transfer
+            && transfer.files.len() > 1
+        {
+            for file in &transfer.files {
+                file_row(ui, &file.name, file.size, false);
             }
         }
     }
-    fn pairing(&self, ui: &mut egui::Ui, state: &DesktopView, node: &Arc<Engine>) {
-        if state.paused && ui.button("Continue on mobile data").activated(ui) {
+
+    fn current(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &DesktopView,
+        node: &Arc<Engine>,
+        transfer: &Transfer,
+    ) {
+        let (color, icon) = match (wording::tone(transfer), &transfer.phase) {
+            (Tone::Good, _) => (GREEN, "\u{f00c}"),
+            (_, Phase::Declined) => (AMBER, "\u{f00d}"),
+            (Tone::Attention, _) => (AMBER, "\u{f071}"),
+            (_, Phase::Comparing | Phase::Confirming) => (FOCUS, "\u{f132}"),
+            (_, Phase::Waiting | Phase::Choosing) => (FOCUS, "\u{f017}"),
+            _ => (FOCUS, Page::Transfers.icon()),
+        };
+        ui.horizontal(|ui| {
+            badge(ui, icon, color);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.;
+                ui.add(egui::Label::new(bold(wording::title(transfer), 18.).color(color)).wrap());
+                ui.add(
+                    egui::Label::new(RichText::new(wording::subject(transfer)).color(MUTED)).wrap(),
+                );
+            });
+        });
+        if matches!(
+            transfer.phase,
+            Phase::Transferring | Phase::Paused | Phase::Confirming
+        ) {
+            let fraction = if transfer.total == 0 {
+                1.
+            } else {
+                transfer.done as f32 / transfer.total as f32
+            };
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .desired_height(7.)
+                    .fill(PRIMARY),
+            );
+            ui.horizontal_wrapped(|ui| {
+                muted(ui, wording::bytes(transfer));
+                if let Some(left) = transfer.time_left() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(bold(wording::time_left(left), 13.));
+                    });
+                }
+            });
+        }
+        if let Some(detail) = wording::detail(transfer) {
+            muted(ui, detail);
+        }
+        for (number, hint) in wording::hints(transfer).iter().enumerate() {
+            ui.add(egui::Label::new(format!("{}  {hint}", number + 1)).wrap());
+        }
+        if !transfer.phase.ended() {
+            self.pairing(ui, state, node);
+            let label = match transfer.direction {
+                Direction::Send => "Stop sending",
+                Direction::Receive => "Stop receiving",
+            };
+            if state.busy && ui.button(label).activated(ui) {
+                node.stop();
+            }
+            return;
+        }
+        if state.busy || self.choosing() {
+            return;
+        }
+        if transfer.direction == Direction::Receive {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if let (Some(label), Some(job)) = (wording::retry(transfer), &transfer.retry)
+                && ui.add(primary(label)).activated(ui)
+            {
+                node.spawn(self.core.rt.handle(), job.clone());
+            }
+            match &transfer.phase {
+                Phase::Saved => {
+                    if ui.add(primary("Send more files")).activated(ui) {
+                        self.recipient = None;
+                        self.step = Step::Files;
+                        self.page = Page::Send;
+                    }
+                }
+                Phase::Failed(Failure::Unreachable) => {
+                    if ui.button("Choose another device").activated(ui) {
+                        self.recipient = None;
+                        self.step = Step::Device;
+                        self.page = Page::Send;
+                    }
+                }
+                _ => {
+                    if ui.add(link("Back to Send")).activated(ui) {
+                        self.page = Page::Send;
+                    }
+                }
+            }
+        });
+    }
+
+    fn interrupted(&mut self, ui: &mut egui::Ui, state: &DesktopView, node: &Arc<Engine>) {
+        if state.busy || self.choosing() {
+            return;
+        }
+        // The result above already offers to start its own batch again.
+        let offered = state
+            .transfer
+            .as_ref()
+            .filter(|transfer| wording::retry(transfer).is_some())
+            .and_then(|transfer| match &transfer.retry {
+                Some(Job::Resume(id)) => Some(id),
+                _ => None,
+            });
+        let mut batches = state
+            .resumable
+            .iter()
+            .filter(|(id, _)| Some(id) != offered)
+            .peekable();
+        if batches.peek().is_none() {
+            return;
+        }
+        ui.separator();
+        heading(ui, "Interrupted batches");
+        muted(ui, "Enable receiving on the other device before resuming.");
+        for (id, label) in batches {
+            ui.add(egui::Label::new(label).wrap());
+            ui.horizontal(|ui| {
+                if ui.add(primary("Resume")).activated(ui) {
+                    node.spawn(self.core.rt.handle(), Job::Resume(id.clone()));
+                }
+                if ui.button("Discard").activated(ui)
+                    && let Err(error) = node.discard_batch(id)
+                {
+                    self.open_error = Some(format!("Could not discard the batch: {error:#}"));
+                }
+            });
+        }
+        if let Some(error) = &self.open_error
+            && state.completed.is_none()
+        {
+            ui.colored_label(RED, error);
+        }
+    }
+
+    fn pairing(&mut self, ui: &mut egui::Ui, state: &DesktopView, node: &Arc<Engine>) {
+        if state
+            .transfer
+            .as_ref()
+            .is_some_and(|t| t.phase == Phase::Paused)
+            && ui.button("Continue on mobile data").activated(ui)
+        {
             node.allow_meter();
         }
         if state.code.is_empty() {
@@ -285,50 +248,10 @@ impl App {
             && ui.button("Codes match · remember device").activated(ui)
             && let Err(error) = node.remember_route(target)
         {
-            node.note(error.to_string());
+            self.trust_error = Some(format!("Could not remember device: {error}"));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // A resumed incoming batch has no new request to replace the last draft.
-    #[test]
-    fn incoming_receipt_cannot_claim_declined_outgoing_files() {
-        let files = ["Cargo.toml", "README.md"].map(|name| SelectedFile {
-            path: PathBuf::from(name),
-            size: std::fs::metadata(name).unwrap().len(),
-        });
-        let details = Details::outgoing("Studio", &files);
-        assert!(details.belongs_to("Recipient declined the batch", false));
-        assert!(!details.belongs_to("Received and verified all 2 files", false));
-        assert!(details.belongs_to("Recipient saved and verified all 2 files", false));
-    }
-
-    // Desktop receipt requirement: byte completion is not a verified save.
-    #[test]
-    fn full_progress_waits_for_confirmation() {
-        let (title, color, _) = status("Sending", Some((13, 13)), true);
-        assert_eq!(title, "Waiting for confirmation");
-        assert_ne!(color, GREEN);
-    }
-
-    #[test]
-    fn both_directions_recognize_single_and_batch_receipts() {
-        for notice in [
-            "Recipient saved and verified all 2 files",
-            "Received and verified all 2 files",
-            "Recipient saved and verified the file",
-            "Received and verified",
-        ] {
-            let (title, color, _) = status(notice, None, false);
-            assert_eq!(title, "Saved and verified", "{notice}");
-            assert_eq!(color, GREEN);
-        }
-        for notice in ["Recipient declined the batch", "2/2 files saved"] {
-            assert_ne!(status(notice, None, false).1, GREEN);
+        if let Some(error) = &self.trust_error {
+            ui.colored_label(RED, error);
         }
     }
 }

@@ -1,7 +1,6 @@
 use super::*;
 use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
+    collections::HashSet,
     time::{Instant, SystemTime},
 };
 
@@ -138,37 +137,44 @@ impl Engine {
         view.selection_notice = messages.join(" ");
     }
 
+    #[cfg(test)]
     pub async fn send_selection(
         self: &Arc<Self>,
         addr: EndpointAddr,
         paths: Vec<PathBuf>,
         verify: bool,
     ) -> Result<()> {
-        if let [path] = paths.as_slice() {
-            return self.send(addr, path.clone(), verify).await;
-        }
         ensure!(
-            (2..=MAX_FILES).contains(&paths.len()),
+            (1..=MAX_FILES).contains(&paths.len()),
             "Select up to {MAX_FILES} files"
         );
-        let _slot = self
-            .clone()
-            .try_slot()
-            .context("Another transfer is active")?;
-        #[cfg(target_os = "android")]
-        crate::platform::job()?;
-        tokio::select! {
-            result = self.prepare_batch(addr, paths, verify) => result,
-            _ = self.stop_job.notified() => bail!("Transfer stopped. Resume from Transfers if preparation finished."),
-        }
+        self.perform(Job::Send {
+            device: short_id(addr.id),
+            target: Target::Address(addr),
+            paths,
+            verify,
+        })
+        .await
     }
 
-    async fn prepare_batch(
+    pub(super) async fn prepare_batch(
         &self,
-        addr: EndpointAddr,
+        target: Target,
+        device: String,
         paths: Vec<PathBuf>,
         verify: bool,
     ) -> Result<()> {
+        // A remembered route is resolved first, so it is stored with the batch.
+        let addr = match &target {
+            Target::Address(addr) => addr.clone(),
+            Target::Route(route) => match resolve(route).await {
+                Ok(addr) => addr,
+                Err(error) => {
+                    self.phase(Phase::Connecting);
+                    return Err(error);
+                }
+            },
+        };
         self.expire_batches()?;
         let outgoing = self.root.join("outgoing");
         tokio::fs::create_dir_all(&outgoing).await?;
@@ -181,7 +187,6 @@ impl Engine {
         let prepared = async {
             let mut files = Vec::with_capacity(paths.len());
             for (index, path) in paths.iter().enumerate() {
-                self.note(format!("Preparing file {} of {}", index + 1, paths.len()));
                 let metadata = tokio::fs::metadata(path).await?;
                 ensure!(metadata.is_file(), "Select regular files");
                 let name = path
@@ -224,14 +229,83 @@ impl Engine {
         }
         let _staged = scratch.keep();
         self.refresh_batches()?;
+        let files = manifest
+            .files
+            .iter()
+            .zip(&paths)
+            .map(|(offer, path)| Item {
+                name: offer.name.clone(),
+                size: offer.size,
+                path: Some(path.clone()),
+            })
+            .collect::<Vec<_>>();
+        let id = manifest.id.clone();
+        self.batches.lock().unwrap().insert(
+            id.clone(),
+            Sources {
+                device,
+                files: files.clone(),
+            },
+        );
+        self.update(|transfer| {
+            transfer.total = files.iter().map(|file| file.size).sum();
+            transfer.files = files;
+            transfer.retry = Some(Job::Resume(id));
+        });
+        self.phase(Phase::Connecting);
         self.run_batch(addr, &manifest, verify).await
     }
 
+    /// The files and device of a batch, from this run if possible and from its manifest if not.
+    pub(super) fn batch_sources(&self, id: &str) -> Sources {
+        if let Some(sources) = self.batches.lock().unwrap().get(id) {
+            return sources.clone();
+        }
+        let stored: Option<(String, String)> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT route, manifest FROM batch_outgoing WHERE id = ?",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        let route = stored.as_ref().and_then(|(route, _)| {
+            url::Url::parse(route)
+                .ok()?
+                .query_pairs()
+                .find(|(key, _)| key == "id")?
+                .1
+                .parse()
+                .ok()
+        });
+        let files = stored
+            .and_then(|(_, manifest)| serde_json::from_str::<Manifest>(&manifest).ok())
+            .map(|manifest| {
+                manifest
+                    .files
+                    .into_iter()
+                    .map(|offer| Item {
+                        name: offer.name,
+                        size: offer.size,
+                        path: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Sources {
+            device: route.map_or_else(|| "the recipient".into(), |id| self.device_label(id)),
+            files,
+        }
+    }
+
+    #[cfg(test)]
     pub async fn resume_batch(self: &Arc<Self>, id: String) -> Result<()> {
-        let _slot = self
-            .clone()
-            .try_slot()
-            .context("Another transfer is active")?;
+        self.perform(Job::Resume(id)).await
+    }
+
+    pub(super) async fn resume(&self, id: String) -> Result<()> {
         self.expire_batches()?;
         let (route, manifest, verify): (String, String, bool) = self
             .db
@@ -242,29 +316,20 @@ impl Engine {
                 [&id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-            .context("This batch is no longer available")?;
+            .map_err(|_| {
+                self.update(|transfer| transfer.retry = None);
+                self.phase(Phase::Preparing);
+                anyhow::anyhow!("This batch is no longer available")
+            })?;
         let manifest: Manifest = serde_json::from_str(&manifest)?;
-        let mut addr = resolve(&route).await?;
-        if let Some(peer) = self
-            .view
-            .lock()
-            .unwrap()
-            .nearby
-            .values()
-            .find(|peer| peer.addr.id == addr.id)
-        {
-            addr.addrs.extend(peer.addr.addrs.iter().cloned());
-        }
+        let addr = self.locate(Target::Route(route)).await?;
         self.db.lock().unwrap().execute(
             "UPDATE batch_outgoing SET touched = ? WHERE id = ?",
             params![now(), id],
         )?;
         #[cfg(target_os = "android")]
         crate::platform::job()?;
-        tokio::select! {
-            result = self.run_batch(addr, &manifest, verify) => result,
-            _ = self.stop_job.notified() => bail!("Transfer stopped. Resume from Transfers."),
-        }
+        self.run_batch(addr, &manifest, verify).await
     }
 
     pub fn discard_batch(self: &Arc<Self>, id: &str) -> Result<()> {
@@ -272,6 +337,13 @@ impl Engine {
             .clone()
             .try_slot()
             .context("Another transfer is active")?;
+        let mut view = self.view.lock().unwrap();
+        if matches!(&view.transfer, Some(Transfer { retry: Some(Job::Resume(current)), .. }) if current == id)
+        {
+            view.transfer = None;
+        }
+        drop(view);
+        self.batches.lock().unwrap().remove(id);
         self.remove_batch(id)
     }
 
@@ -368,18 +440,13 @@ impl Engine {
     }
 
     async fn run_batch(&self, addr: EndpointAddr, manifest: &Manifest, verify: bool) -> Result<()> {
-        self.note("Connecting to recipient");
-        let conn = timeout(Duration::from_secs(20), self.ep.connect(addr.clone(), ALPN))
-            .await
-            .context("Recipient unreachable. Check receiving mode and try again.")?
-            .context("Batch connection failed. Check receiving mode and use a batch-capable AeroFile on both devices.")?;
+        let conn = self.connect(addr.clone(), ALPN).await?;
         let result = self.serve_batch(&conn, addr, manifest, verify).await;
-        conn.close(0u32.into(), b"finished");
-        let remove = result?;
-        if remove {
-            self.remove_batch(&manifest.id)?;
+        // A failure is reported from the connection as the peer left it, so only close on success.
+        if result.is_ok() {
+            conn.close(0u32.into(), b"finished");
         }
-        Ok(())
+        result
     }
 
     async fn serve_batch(
@@ -388,7 +455,7 @@ impl Engine {
         addr: EndpointAddr,
         manifest: &Manifest,
         verify: bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let total = manifest.validate()?;
         let (mut offer, mut reply) = conn.open_bi().await?;
         offer.write_all(&serde_json::to_vec(manifest)?).await?;
@@ -399,21 +466,14 @@ impl Engine {
             view.trust_target = Some(addr);
         }
         if verify && !self.trusted(conn.remote_id()) {
-            let (confirm, decision) = oneshot::channel();
-            self.view.lock().unwrap().verify_sender = Some(confirm);
-            ensure!(
-                tokio::select! {
-                    answer = timeout(Duration::from_secs(180), decision) => answer??,
-                    _ = conn.closed() => false,
-                },
-                "Pairing was cancelled"
-            );
+            ensure!(self.confirm_code(conn).await?, "Pairing was cancelled");
         }
-        self.note("Waiting for recipient to accept");
+        self.phase(Phase::Waiting);
         match timeout(Duration::from_secs(190), read_response(&mut reply)).await?? {
             Response::Declined => {
-                self.note("Recipient declined the batch");
-                return Ok(true);
+                self.update(|transfer| transfer.retry = None);
+                self.phase(Phase::Declined);
+                return self.remove_batch(&manifest.id);
             }
             Response::Accepted => {}
             Response::Interrupted { saved } if saved <= manifest.files.len() => {
@@ -430,6 +490,8 @@ impl Engine {
             let mut saved = HashSet::new();
             let mut saved_bytes = 0;
             let mut transferred = 0u64;
+            let mut unreported = 0u64;
+            self.progress(0, 0);
             let by_hash: HashMap<_, _> = manifest.files.iter().map(|file| (file.hash, file)).collect();
             let mut tick = Instant::now();
             loop {
@@ -445,18 +507,20 @@ impl Engine {
                                 bail!("Unexpected batch content request");
                             };
                             let file = by_hash.get(&req.hash).context("Content is outside this batch")?;
-                            let bytes = requested_bytes(&req, file)?;
+                            let (bytes, _) = requested_bytes(&req, file)?;
                             tokio::select! {
                                 result = self.network_gate(&mut allowed) => result?,
                                 _ = conn.closed() => bail!("Recipient disconnected. Resume from Transfers."),
                             }
                             if transferred == 0 {
-                                self.note(format!("Sending {} · {}/{} saved", file.name, saved.len(), manifest.files.len()));
+                                self.progress(saved_bytes, 0);
                             }
                             provider::handle_get(pair, (*store).clone(), req).await?;
                             transferred = transferred.saturating_add(bytes).min(file.size);
-                            if tick.elapsed() >= PROGRESS_INTERVAL {
-                                self.view.lock().unwrap().progress = Some(((saved_bytes + transferred).min(total), total));
+                            let done = (saved_bytes + transferred).min(total);
+                            unreported += bytes.min(file.size);
+                            if tick.elapsed() >= PROGRESS_INTERVAL || done == total {
+                                self.progress(done, std::mem::take(&mut unreported));
                                 tick = Instant::now();
                             }
                         }
@@ -466,12 +530,16 @@ impl Engine {
                     Response::Saved(index) if index < manifest.files.len() && saved.insert(index) => {
                         saved_bytes += manifest.files[index].size;
                         transferred = 0;
-                        self.view.lock().unwrap().progress = Some((saved_bytes, total));
-                        self.note(format!("{}/{} files saved", saved.len(), manifest.files.len()));
+                        self.confirmed(&manifest.id, index);
+                        self.progress(saved_bytes, std::mem::take(&mut unreported));
+                        self.update(|transfer| transfer.saved = saved.len());
                     }
                     Response::Finished if saved.len() == manifest.files.len() => {
-                        self.note(format!("Recipient saved and verified all {} files", saved.len()));
-                        break Ok(true);
+                        // Record the success before any await that a late stop could cancel.
+                        self.saved();
+                        self.batches.lock().unwrap().remove(&manifest.id);
+                        self.remove_batch(&manifest.id)?;
+                        break Ok(());
                     }
                     Response::Interrupted { saved } if saved <= manifest.files.len() => {
                         bail!("Recipient saved {saved}/{} files. Check the recipient and resume from Transfers.", manifest.files.len());
@@ -503,6 +571,7 @@ impl Engine {
                 )
                 .optional()?
         };
+        self.incoming_transfer(peer, &manifest.files);
         let folder = if let Some((original, folder)) = existing {
             ensure!(
                 serde_json::from_str::<Manifest>(&original)? == manifest,
@@ -530,6 +599,7 @@ impl Engine {
                         &manifest,
                         total,
                         "Choose a new folder for pending files",
+                        true,
                     )
                     .await?
                 else {
@@ -559,9 +629,10 @@ impl Engine {
         } else {
             let label = format!("{} files", manifest.files.len());
             let Some(folder) = self
-                .choose_batch_folder(&conn, &manifest, total, &label)
+                .choose_batch_folder(&conn, &manifest, total, &label, false)
                 .await?
             else {
+                self.phase(Phase::Declined);
                 write_response(&mut reply, &Response::Declined).await?;
                 reply.finish()?;
                 let _ = timeout(Duration::from_secs(5), conn.closed()).await;
@@ -581,24 +652,17 @@ impl Engine {
         #[cfg(target_os = "android")]
         crate::platform::job()?;
         write_response(&mut reply, &Response::Accepted).await?;
+        self.phase(Phase::Transferring);
         let cache = self
             .root
             .join("incoming-batches")
             .join(format!("{peer_text}-{}", manifest.id));
         let incoming = FsStore::load(&cache).await?;
         tokio::fs::write(cache.join("last-attempt"), now().to_string()).await?;
-        let mut progress = ReceiveProgress { total, saved: 0 };
+        let mut saved = 0;
         let result = self
-            .download_batch(
-                &conn,
-                &mut reply,
-                &manifest,
-                &folder,
-                &incoming,
-                &mut progress,
-            )
+            .download_batch(&conn, &mut reply, &manifest, &folder, &incoming, &mut saved)
             .await;
-        let saved = progress.saved;
         let shutdown = incoming.shutdown().await;
         if let Err(error) = result {
             let _ = write_response(&mut reply, &Response::Interrupted { saved }).await;
@@ -607,13 +671,10 @@ impl Engine {
             bail!("Saved {saved}/{} files. {error:#}", manifest.files.len());
         }
         shutdown?;
+        self.saved();
         let _ = tokio::fs::remove_dir_all(cache).await;
         write_response(&mut reply, &Response::Finished).await?;
         reply.finish()?;
-        self.note(format!(
-            "Received and verified all {} files",
-            manifest.files.len()
-        ));
         let _ = timeout(Duration::from_secs(5), conn.closed()).await;
         Ok(())
     }
@@ -624,6 +685,7 @@ impl Engine {
         manifest: &Manifest,
         total: u64,
         label: &str,
+        replacement: bool,
     ) -> Result<Option<PathBuf>> {
         let (answer, decision) = oneshot::channel();
         self.view.lock().unwrap().request = Some(Request {
@@ -636,6 +698,7 @@ impl Engine {
             peer: conn.remote_id(),
             code: code(conn)?,
             answer,
+            replacement,
         });
         let chosen = tokio::select! {
             decision = timeout(Duration::from_secs(180), decision) => decision??,
@@ -654,15 +717,16 @@ impl Engine {
         manifest: &Manifest,
         folder: &Path,
         incoming: &FsStore,
-        progress: &mut ReceiveProgress,
+        saved: &mut usize,
     ) -> Result<()> {
         use rusqlite::OptionalExtension;
         let peer = conn.remote_id().to_string();
-        let mut stop = std::pin::pin!(self.stop_job.notified());
-        stop.as_mut().enable();
+        let mut stop = std::pin::pin!(self.stopped());
         let mut completed_bytes = 0;
         let mut allowed = false;
         let mut tick = Instant::now();
+        let mut unreported = 0;
+        self.progress(0, 0);
         for (index, file) in manifest.files.iter().enumerate() {
             tokio::select! {
                 biased;
@@ -675,12 +739,6 @@ impl Engine {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional()?;
             if !matches!(record, Some((_, Some(_)))) {
-                self.note(format!(
-                    "Receiving {} · {}/{} saved",
-                    file.name,
-                    progress.saved,
-                    manifest.files.len()
-                ));
                 let key = format!("{}-{}-{index}", &peer[..12], manifest.id);
                 let stage = crate::platform::batch_stage(folder, &self.root, &key)?;
                 let pending = record.map(|(target, _)| target);
@@ -733,14 +791,14 @@ impl Engine {
                         };
                         let local = incoming.remote().local_for_request(request).await?;
                         if !local.is_complete() {
+                            unreported += end - offset;
                             tokio::select! {
                                 result = incoming.remote().execute_get(conn.clone(), local.missing()) => { result?; }
                                 _ = &mut stop => bail!("Transfer stopped. Ask the sender to resume."),
                             }
                         }
                         if tick.elapsed() >= PROGRESS_INTERVAL {
-                            self.view.lock().unwrap().progress =
-                                Some((completed_bytes + end, progress.total));
+                            self.progress(completed_bytes + end, std::mem::take(&mut unreported));
                             tick = Instant::now();
                         }
                     }
@@ -790,18 +848,14 @@ impl Engine {
                 crate::platform::batch_clear_stage(&stage);
                 self.view.lock().unwrap().completed = Some(path);
             }
-            progress.saved += 1;
+            *saved += 1;
             completed_bytes += file.size;
-            self.view.lock().unwrap().progress = Some((completed_bytes, progress.total));
+            self.progress(completed_bytes, std::mem::take(&mut unreported));
+            self.update(|transfer| transfer.saved = *saved);
             write_response(reply, &Response::Saved(index)).await?;
         }
         Ok(())
     }
-}
-
-struct ReceiveProgress {
-    total: u64,
-    saved: usize,
 }
 
 fn ensure_regular_readable(path: &Path, metadata: &std::fs::Metadata) -> std::io::Result<()> {

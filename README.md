@@ -63,7 +63,7 @@ AeroFile supports up to **256 files per batch**. Both devices need a batch-capab
 1. Open AeroFile on both devices. On the destination, open **Receive** and enable discovery.
 2. On the sender, open **Send** and choose one or more files. On Linux, you can also drop files into the window. On Android, you can share them from another app.
 3. Choose a device. On Linux, check **Review** and press **Send** with the file count and recipient. **Back** changes the device; **Edit files** adds or removes files. The recipient approves the batch once and chooses one folder. On Android, choose a writable on-device folder, such as a subfolder under Documents.
-4. Check **Transfers** for confirmation. On Linux, wait for **Saved and verified** even if the byte counter reaches 100%. If a batch is interrupted, enable receiving on the recipient again and select **Resume** on the sender.
+4. Check **Transfers** for confirmation. On Linux, wait for **Saved and verified** even if the byte counter reaches 100%. Either side can stop a transfer at any point with **Stop sending** or **Stop receiving**. Once the recipient has saved and verified the files, they leave your selection, so the next send holds only what you add after. A transfer that stops or is declined keeps them selected. If a batch is stopped or interrupted, enable receiving on the recipient again and select **Resume** on the sender.
 
 ## Build and run
 
@@ -107,6 +107,7 @@ Run `./android/build-apk.sh --pilot` to build `android/app/build/outputs/apk/pil
 - If Nearby stays empty, enable receiving on the destination and scan or copy its invitation. You can also type its displayed IP address and port. For a new device reached by typed address, compare the code on both screens before allowing the send.
 - A LAN invitation needs a network that allows the devices to talk directly. A guest network with client isolation may require the relay.
 - Android pauses at a transfer window boundary when it detects a metered network. The user can continue on mobile data or wait for an unmetered network.
+- If AeroFile could not reach the recipient, turn receiving on there and select **Try again**, or **Choose another device**. Your files stay selected.
 - After an interrupted single-file transfer, send and accept the same file again to reuse verified ranges. For a batch, use **Resume** in Transfers. Pending batch data is retained for seven days.
 - Linux saves to an unused filename in a destination that supports hard links. Android saves through the system document picker.
 
