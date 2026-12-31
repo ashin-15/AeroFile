@@ -1,0 +1,249 @@
+name: Release build
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/generate-third-party-notices.py
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  verify-version:
+    name: Verify versions match
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      version_code: ${{ steps.check.outputs.version_code }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - id: check
+        name: Check Cargo.toml, Cargo.lock, Gradle, and PKGBUILD
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          cargo_toml = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          v_toml = cargo_toml["package"]["version"]
+
+          cargo_lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
+          v_lock = next(
+              p["version"] for p in cargo_lock["package"] if p["name"] == "aerofile"
+          )
+
+          gradle = Path("android/app/build.gradle.kts").read_text(encoding="utf-8")
+          m_name = re.search(r'versionName\s*=\s*"([^"]+)"', gradle)
+          m_code = re.search(r'versionCode\s*=\s*(\d+)', gradle)
+          if not m_name or not m_code:
+              raise SystemExit("Could not parse versionName/versionCode from build.gradle.kts")
+          v_gradle = m_name.group(1)
+          v_code = m_code.group(1)
+
+          pkgbuild = Path("packaging/arch/PKGBUILD").read_text(encoding="utf-8")
+          m_pkg = re.search(r'^pkgver=([^\s]+)$', pkgbuild, re.MULTILINE)
+          if not m_pkg:
+              raise SystemExit("Could not parse pkgver from packaging/arch/PKGBUILD")
+          v_pkg = m_pkg.group(1)
+
+          versions = {
+              "Cargo.toml": v_toml,
+              "Cargo.lock": v_lock,
+              "android/app/build.gradle.kts": v_gradle,
+              "packaging/arch/PKGBUILD": v_pkg,
+          }
+          print("Detected versions:", versions, "versionCode:", v_code)
+          if len(set(versions.values())) != 1:
+              raise SystemExit(f"Version mismatch across release files: {versions}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={v_toml}\n")
+              out.write(f"version_code={v_code}\n")
+          PY
+
+  linux:
+    name: Linux x86_64 release archive
+    needs: verify-version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libwayland-dev libxkbcommon-dev desktop-file-utils xvfb
+      - name: Run Rust checks
+        env:
+          AEROFILE_RELAY: ""
+        run: |
+          env -u AEROFILE_RELAY cargo +stable fmt --check
+          env -u AEROFILE_RELAY cargo +stable clippy --locked --all-targets -- -D warnings
+          env -u AEROFILE_RELAY cargo +stable test --locked
+      - name: Build and package Linux release archive
+        env:
+          VERSION: ${{ needs.verify-version.outputs.version }}
+        run: |
+          env -u AEROFILE_RELAY cargo +stable build --locked --release --bin aerofile
+          stage="dist/aerofile-${VERSION}-linux-x86_64"
+          mkdir -p "$stage/scripts" "$stage/assets/fonts"
+          strip -o "$stage/aerofile" target/release/aerofile
+          chmod 0755 "$stage/aerofile"
+          cp scripts/install-local.sh "$stage/scripts/install-local.sh"
+          chmod 0755 "$stage/scripts/install-local.sh"
+          cp assets/aerofile.svg "$stage/assets/aerofile.svg"
+          cp assets/fonts/OFL.txt "$stage/assets/fonts/OFL.txt"
+          cp README.md "$stage/README.md"
+          cp LICENSE "$stage/LICENSE"
+          python3 scripts/generate-third-party-notices.py --platform linux --output "$stage/THIRD-PARTY-NOTICES.txt"
+          tar -C dist -czf "dist/aerofile-${VERSION}-linux-x86_64.tar.gz" "aerofile-${VERSION}-linux-x86_64"
+      - name: Verify Linux archive, glibc, home paths, and disposable install
+        env:
+          VERSION: ${{ needs.verify-version.outputs.version }}
+        run: |
+          archive="dist/aerofile-${VERSION}-linux-x86_64.tar.gz"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          tar -C "$tmp" -xzf "$archive"
+          extracted="$tmp/aerofile-${VERSION}-linux-x86_64"
+
+          # Verify maximum required glibc version is 2.39 or older.
+          max_glibc=$(readelf --version-info "$extracted/aerofile" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n1 | sed 's/GLIBC_//')
+          echo "Max required glibc: ${max_glibc:-none}"
+          python3 - "$max_glibc" <<'PY'
+          import sys
+          raw = sys.argv[1]
+          if raw:
+              major, minor = (int(x) for x in raw.split("."))
+              if (major, minor) > (2, 39):
+                  raise SystemExit(f"Binary requires glibc {raw}, newer than 2.39")
+          PY
+
+          # Verify neither binary nor notices embed the runner home path.
+          if grep -aFq "$HOME" "$extracted/aerofile" "$extracted/THIRD-PARTY-NOTICES.txt"; then
+            echo "::error::Found runner home path in Linux release artifact"
+            exit 1
+          fi
+
+          # Install into a disposable home and verify files are staged cleanly.
+          mkdir -p "$tmp/bin" "$tmp/data" "$tmp/runtime"
+          chmod 0700 "$tmp/runtime"
+          (
+            cd "$extracted"
+            AEROFILE_BIN_DIR="$tmp/bin" XDG_DATA_HOME="$tmp/data" ./scripts/install-local.sh --prebuilt ./aerofile
+          )
+          test -x "$tmp/bin/aerofile"
+          test -f "$tmp/data/applications/aerofile.desktop"
+          test -f "$tmp/data/icons/hicolor/scalable/apps/aerofile.svg"
+
+          # Confirm the installed binary can start on a virtual display.
+          set +e
+          timeout 4 env HOME="$tmp" XDG_DATA_HOME="$tmp/data" XDG_RUNTIME_DIR="$tmp/runtime" AEROFILE_PORT=41799 xvfb-run -a "$tmp/bin/aerofile"
+          rc=$?
+          set -e
+          echo "Virtual display launch exit code: $rc"
+          if [[ $rc -ne 124 && $rc -ne 0 ]]; then
+            echo "::error::Installed Linux binary exited unexpectedly with code $rc"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: aerofile-${{ needs.verify-version.outputs.version }}-linux-x86_64
+          path: dist/aerofile-${{ needs.verify-version.outputs.version }}-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  android:
+    name: Android ARM64 unsigned release APK
+    needs: verify-version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify Android SDK and install Rust target
+        run: |
+          for sdk_file in platforms/android-35/android.jar build-tools/35.0.0/aapt2 ndk/29.0.14206865/source.properties; do
+            if [[ ! -f "$ANDROID_HOME/$sdk_file" ]]; then
+              echo "::error::Missing Android SDK component: $sdk_file"
+              exit 1
+            fi
+          done
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+      - name: Bundle license and third-party notices for Android
+        run: |
+          mkdir -p android/app/src/main/assets
+          cp LICENSE android/app/src/main/assets/LICENSE
+          cp assets/fonts/OFL.txt android/app/src/main/assets/OFL.txt
+          python3 scripts/generate-third-party-notices.py --platform android --output android/app/src/main/assets/THIRD-PARTY-NOTICES.txt
+      - name: Build unsigned release APK
+        run: env -u ANDROID_NDK_HOME -u AEROFILE_RELAY ./android/build-apk.sh --release --no-daemon
+      - name: Verify APK metadata, bundled notices, home paths, and 16 KB alignment
+        env:
+          VERSION: ${{ needs.verify-version.outputs.version }}
+          VERSION_CODE: ${{ needs.verify-version.outputs.version_code }}
+        run: |
+          apk="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -f "$apk"
+
+          aapt2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          badging="$("$aapt2" dump badging "$apk")"
+          echo "$badging" | head -n 5
+          echo "$badging" | grep -q "package: name='sh.aerofile' versionCode='${VERSION_CODE}' versionName='${VERSION}'"
+          if echo "$badging" | grep -q "application-debuggable"; then
+            echo "::error::Release APK must not be debuggable"
+            exit 1
+          fi
+
+          listing="$(unzip -Z1 "$apk")"
+          for required in assets/LICENSE assets/OFL.txt assets/THIRD-PARTY-NOTICES.txt; do
+            if ! echo "$listing" | grep -qx "$required"; then
+              echo "::error::Missing $required in APK"
+              exit 1
+            fi
+          done
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          unzip -q "$apk" 'lib/arm64-v8a/*.so' 'assets/*' -d "$tmp"
+
+          if grep -aRqsF "$HOME" "$tmp"; then
+            echo "::error::Found runner home path in Android release artifact"
+            exit 1
+          fi
+
+          readelf_bin="$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          python3 - "$readelf_bin" "$tmp"/lib/arm64-v8a/*.so <<'PY'
+          import re, subprocess, sys
+          readelf = sys.argv[1]
+          for so in sys.argv[2:]:
+              out = subprocess.check_output([readelf, "-lW", so], text=True)
+              aligns = []
+              for line in out.splitlines():
+                  if line.lstrip().startswith("LOAD"):
+                      parts = line.split()
+                      aligns.append(int(parts[-1], 16))
+              if not aligns:
+                  raise SystemExit(f"No LOAD segments found in {so}")
+              min_align = min(aligns)
+              print(f"{so}: min LOAD align = {hex(min_align)}")
+              if min_align < 0x4000:
+                  raise SystemExit(f"{so} is not 16 KB aligned (min LOAD align {hex(min_align)})")
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: aerofile-${{ needs.verify-version.outputs.version }}-android-arm64-unsigned
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error

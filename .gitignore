@@ -6,3 +6,4 @@
 /packaging/arch/src/
 /packaging/arch/pkg/
 /packaging/arch/*.pkg.tar.*
+/android/app/src/main/assets/

@@ -17,8 +17,10 @@ Pick a device, share files, and see when the recipient has saved and verified th
   <a href="#screenshots">Screenshots</a> ·
   <a href="#why-aerofile">Why AeroFile?</a> ·
   <a href="#send-files">Send files</a> ·
+  <a href="#install">Install</a> ·
   <a href="#build-and-run">Build and run</a> ·
-  <a href="#private-relay">Private relay</a>
+  <a href="#private-relay">Private relay</a> ·
+  <a href="#license">License</a>
 </p>
 
 ## Screenshots
@@ -66,6 +68,40 @@ AeroFile supports up to **256 files per batch**. Both devices need a batch-capab
 4. Check **Transfers** for confirmation. On Linux, wait for **Saved and verified** even if the byte counter reaches 100%. Either side can stop a transfer at any point with **Stop sending** or **Stop receiving**. Once the recipient has saved and verified the files, they leave your selection, so the next send holds only what you add after. A transfer that stops or is declined keeps them selected. If a batch is stopped or interrupted, enable receiving on the recipient again and select **Resume** on the sender.
 
 On Android, AeroFile follows the system font size. TalkBack cannot read the app yet. On Linux, AeroFile names its controls for screen readers, but Orca reads only status changes and the comparison code, not buttons.
+
+## Install
+
+Download release files from the [GitHub Releases](https://github.com/ashin-15/AeroFile/releases) page. Release downloads are built without a relay (`AEROFILE_RELAY` is unset).
+
+Verify downloaded files against `SHA256SUMS` before installing:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+### Linux (x86_64)
+
+Requires Ubuntu 24.04 or newer, or Arch Linux, with Wayland or X11 graphics drivers and an XDG desktop portal. Extract the archive, enter its folder, and run the local installer without sudo:
+
+```sh
+tar -xzf aerofile-0.2.0-linux-x86_64.tar.gz
+cd aerofile-0.2.0-linux-x86_64
+./scripts/install-local.sh --prebuilt ./aerofile
+```
+
+The archive contains the stripped `aerofile` executable, `scripts/install-local.sh`, the icon, this README, `LICENSE`, `assets/fonts/OFL.txt`, and `THIRD-PARTY-NOTICES.txt`.
+
+### Android (ARM64)
+
+Requires Android 14 or newer on ARM64. Download `aerofile-0.2.0-android-arm64.apk` and install it directly.
+
+Regular **AeroFile** (`sh.aerofile`) releases are signed with the same pilot signing key so existing installs update in place with their data and remembered devices kept. Expected signing certificate SHA-256:
+
+```text
+7f1354684e796642dfa1d0207fa799825f27f2263580acdbee84d10856de97c8
+```
+
+The APK bundles `LICENSE`, `OFL.txt`, and `THIRD-PARTY-NOTICES.txt` under `assets/`.
 
 ## Build and run
 
@@ -137,3 +173,7 @@ The transfer tests use real loopback TCP and UDP sockets. They cover pairing, me
 Compare batch and single-file throughput locally with `cargo test --release --locked compares_batch_and_legacy_throughput -- --ignored --nocapture`. The benchmark uses 256 small files and a mixed 2 GiB batch. Use a temporary directory with several GiB of free space.
 
 To test the private relay on loopback, point `AEROFILE_TEST_RELAY` at the server binary and run `cargo test --locked forwards_transfer_through_allowlisted_relay -- --ignored`. The test disables direct routes, verifies the saved bytes, and checks that an endpoint outside the allowlist stays offline.
+
+## License
+
+AeroFile is licensed under the [MIT License](LICENSE). The bundled JetBrains Mono Nerd Font files are licensed under the [SIL Open Font License 1.1](assets/fonts/OFL.txt). Third-party dependency notices are generated for each release build by `scripts/generate-third-party-notices.py` and included as `THIRD-PARTY-NOTICES.txt` in the Linux archive and `assets/THIRD-PARTY-NOTICES.txt` in the Android APK.
