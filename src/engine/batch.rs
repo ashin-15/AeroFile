@@ -1011,29 +1011,8 @@ async fn read_response(stream: &mut iroh::endpoint::RecvStream) -> Result<Respon
 mod tests {
     use super::*;
 
-    // The engine needs one number for UDP and TCP. Port 0 lets UDP choose it, which can be one
-    // TCP already holds, and only that collision is worth another draw.
     async fn endpoint(root: PathBuf) -> Result<Arc<Engine>> {
-        let mut draws_left = 8;
-        loop {
-            let started = Engine::start_configured(
-                root.clone(),
-                Default::default(),
-                RelayMode::Disabled,
-                Some(0),
-            )
-            .await;
-            draws_left -= 1;
-            match started {
-                Err(error)
-                    if draws_left > 0
-                        && error
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse) => {
-                }
-                started => return started,
-            }
-        }
+        Engine::start_configured(root, Default::default(), RelayMode::Disabled, Some(0)).await
     }
 
     async fn pending_request(receiver: &Engine) -> Result<Request> {
