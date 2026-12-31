@@ -63,7 +63,8 @@ impl Phase {
 pub struct Item {
     pub name: String,
     pub size: u64,
-    /// The selected source file. Absent for received files and batches resumed after a restart.
+    /// The selected source file. Absent for received files, batches resumed after a restart, and
+    /// batch files already confirmed saved, which have left the selection.
     pub path: Option<PathBuf>,
 }
 
@@ -168,6 +169,15 @@ pub(super) struct Sources {
     pub files: Vec<Item>,
 }
 
+/// Files added while sending stay selected, as does one whose size has since changed.
+fn deselect(files: &mut Vec<SelectedFile>, sent: &[Item]) {
+    files.retain(|selected| {
+        !sent
+            .iter()
+            .any(|item| item.path.as_ref() == Some(&selected.path) && item.size == selected.size)
+    });
+}
+
 pub(super) fn short_id(id: EndpointId) -> String {
     format!("Device {}", &id.to_string()[..12])
 }
@@ -218,13 +228,33 @@ impl Engine {
         transfer.saved = transfer.files.len();
         transfer.retry = None;
         if transfer.direction == Direction::Send {
-            // Files added while sending stay selected, as does one whose size has since changed.
-            files.retain(|selected| {
-                !transfer.files.iter().any(|sent| {
-                    sent.path.as_ref() == Some(&selected.path) && sent.size == selected.size
-                })
-            });
+            deselect(files, &transfer.files);
             selection_notice.clear();
+        }
+    }
+
+    /// A batch file the recipient confirmed saved. It leaves the selection now, because the batch
+    /// may still end early.
+    pub(super) fn confirmed(&self, batch: &str, index: usize) {
+        {
+            let mut view = self.view.lock().unwrap();
+            let View {
+                transfer, files, ..
+            } = &mut *view;
+            if let Some(item) = transfer.as_mut().and_then(|t| t.files.get_mut(index)) {
+                deselect(files, std::slice::from_ref(item));
+                item.path = None;
+            }
+        }
+        // A resume must not remove this file again if it has been selected anew by then.
+        if let Some(item) = self
+            .batches
+            .lock()
+            .unwrap()
+            .get_mut(batch)
+            .and_then(|sources| sources.files.get_mut(index))
+        {
+            item.path = None;
         }
     }
 
@@ -562,6 +592,41 @@ mod tests {
             drop(request);
             assert_eq!(pair.selected(), std::slice::from_ref(&file));
         }
+        Ok(())
+    }
+
+    // AeroFile plan, piece 1: clear only the files that were sent, only after a verified save,
+    // including those a batch confirmed before it ended early.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_batch_that_ends_early_keeps_only_unsaved_files_selected() -> Result<()> {
+        let pair = Pair::new().await?;
+        let paths = vec![pair.select("one"), pair.select("two")];
+        let destination = pair.folder("received");
+        pair.send(&paths, false)?;
+        let request = pair.request().await;
+        let id: String = pair.sender.db.lock().unwrap().query_row(
+            "SELECT id FROM batch_outgoing",
+            [],
+            |row| row.get(0),
+        )?;
+        // A file where the second item's staging folder belongs stops the batch after the first.
+        let peer = pair.sender.ep.id().to_string();
+        let blocked = destination.join(format!(".aerofile-{}-{id}-1.part", &peer[..12]));
+        std::fs::write(blocked, b"in the way")?;
+        request.answer.send(Some(destination)).unwrap();
+        pair.idle().await;
+        let transfer = pair.sender.view.lock().unwrap().transfer.clone().unwrap();
+        assert!(
+            matches!(transfer.phase, Phase::Failed(_)),
+            "{:?}",
+            transfer.phase
+        );
+        assert_eq!(transfer.saved, 1);
+        assert_eq!(pair.selected(), [paths[1].clone()]);
+        assert_eq!(
+            crate::wording::detail(&transfer).unwrap(),
+            "Recipient saved 1/2 files. Check the recipient and resume from Transfers. The other file is still selected."
+        );
         Ok(())
     }
 

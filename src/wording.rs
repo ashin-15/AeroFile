@@ -61,14 +61,20 @@ pub fn subject(transfer: &Transfer) -> String {
 pub fn detail(transfer: &Transfer) -> Option<String> {
     let device = &transfer.device;
     let send = transfer.direction == Direction::Send;
-    let kept = if !send || transfer.files.iter().any(|file| file.path.is_none()) {
-        ""
-    } else if transfer.files.len() == 1 {
-        " Your file is still selected."
-    } else {
-        " Your files are still selected."
-    };
     let count = transfer.files.len();
+    let selected = transfer
+        .files
+        .iter()
+        .filter(|file| file.path.is_some())
+        .count();
+    let kept = match selected {
+        _ if !send => String::new(),
+        0 => String::new(),
+        1 if count == 1 => " Your file is still selected.".into(),
+        all if all == count => " Your files are still selected.".into(),
+        1 => " The other file is still selected.".into(),
+        rest => format!(" The other {rest} files are still selected."),
+    };
     // A file counts only once the recipient confirms it, never because its bytes moved.
     let outcome = if transfer.saved > 0 {
         format!("{} of {count} files saved and verified.", transfer.saved)
@@ -98,7 +104,11 @@ pub fn detail(transfer: &Transfer) -> Option<String> {
             format!("The connection ended. {outcome}{kept}{again}")
         }
         Phase::Failed(Failure::Other(error)) => {
-            format!("{error}{}{kept}", if kept.is_empty() { "" } else { "." })
+            if kept.is_empty() {
+                error.clone()
+            } else {
+                format!("{}.{kept}", error.trim_end_matches('.'))
+            }
         }
         _ => return None,
     })

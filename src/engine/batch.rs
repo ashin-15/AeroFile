@@ -530,6 +530,7 @@ impl Engine {
                     Response::Saved(index) if index < manifest.files.len() && saved.insert(index) => {
                         saved_bytes += manifest.files[index].size;
                         transferred = 0;
+                        self.confirmed(&manifest.id, index);
                         self.progress(saved_bytes, std::mem::take(&mut unreported));
                         self.update(|transfer| transfer.saved = saved.len());
                     }
