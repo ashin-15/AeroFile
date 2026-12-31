@@ -1,8 +1,8 @@
 use crate::{
     AppCore,
     appearance::{paint_logo, size_label},
-    engine::{Engine, SelectedFile, View, invite, resolve},
-    platform,
+    engine::{Engine, Job, SelectedFile, Target, Transfer, View, invite, resolve},
+    platform, wording,
 };
 use anyhow::Context as _;
 use eframe::egui::{
@@ -101,8 +101,6 @@ pub(crate) struct App {
     step: Step,
     review_id: u64,
     advance_after_pick: bool,
-    activity: Option<transfer::Details>,
-    sending: Option<tokio::task::JoinHandle<()>>,
     open_error: Option<String>,
     recipient: Option<Recipient>,
     selected_name: String,
@@ -141,8 +139,6 @@ impl App {
             },
             review_id: 0,
             advance_after_pick: false,
-            activity: None,
-            sending: None,
             open_error: None,
             core,
             page: Page::Send,
@@ -445,40 +441,23 @@ impl App {
         let Some(recipient) = &self.recipient else {
             return;
         };
-        let (addr, route, verify) = match recipient {
-            Recipient::Nearby(addr) => (
-                state
-                    .peers
-                    .iter()
-                    .find(|peer| peer.addr.id == addr.id)
-                    .map(|peer| peer.addr.clone()),
-                None,
-                false,
-            ),
-            Recipient::Remembered(route) => (None, Some(route.clone()), false),
-            Recipient::Manual { addr, verify } => (Some(addr.clone()), None, *verify),
-        };
-        let paths = state.files.iter().map(|file| file.path.clone()).collect();
-        let node = node.clone();
-        node.note("Preparing to send");
-        self.activity = Some(transfer::Details::outgoing(
-            &self.selected_name,
-            &state.files,
-        ));
-        self.sending = Some(self.core.rt.spawn(async move {
-            let result = async {
-                let addr = match (addr, route) {
-                    (Some(addr), _) => addr,
-                    (_, Some(route)) => resolve(&route).await?,
-                    _ => anyhow::bail!("Select a device to send this file"),
+        let (target, verify) = match recipient {
+            Recipient::Nearby(addr) => {
+                let Some(peer) = state.peers.iter().find(|peer| peer.addr.id == addr.id) else {
+                    return;
                 };
-                node.send_selection(addr, paths, verify).await
+                (Target::Address(peer.addr.clone()), false)
             }
-            .await;
-            if let Err(error) = result {
-                node.note(format!("{error:#}"));
-            }
-        }));
+            Recipient::Remembered(route) => (Target::Route(route.clone()), false),
+            Recipient::Manual { addr, verify } => (Target::Address(addr.clone()), *verify),
+        };
+        let job = Job::Send {
+            target,
+            device: self.selected_name.clone(),
+            paths: state.files.iter().map(|file| file.path.clone()).collect(),
+            verify,
+        };
+        node.spawn(self.core.rt.handle(), job);
         self.page = Page::Transfers;
     }
     fn receive_page(&mut self, ui: &mut egui::Ui, state: &DesktopView, node: &Arc<Engine>) {
@@ -496,7 +475,7 @@ impl App {
                 if request.files.is_empty() {
                     file_row(ui, &request.name, request.size, false);
                 } else {
-                    if request.name.starts_with("Choose") {
+                    if request.replacement {
                         ui.colored_label(AMBER, &request.name);
                     }
                     for file in &request.files {
@@ -528,7 +507,6 @@ impl App {
                             platform::destination(&request.name, &request.code, node);
                         if self.file_dialog.is_some() {
                             self.open_error = None;
-                            self.activity = Some(transfer::Details::incoming(request));
                             self.page = Page::Transfers;
                         }
                     }
@@ -537,16 +515,11 @@ impl App {
                         .activated(ui)
                         && let Some(current) = {
                             let mut view = node.view.lock().unwrap();
-                            let current = view.request.take_if(|r| r.code == request.code);
-                            if current.is_some() {
-                                view.notice = "You declined the request".into();
-                            }
-                            current
+                            view.request.take_if(|r| r.code == request.code)
                         }
                     {
                         let _ = current.answer.send(None);
                         self.open_error = None;
-                        self.activity = Some(transfer::Details::incoming(request));
                         self.page = Page::Transfers;
                     }
                 });
@@ -852,23 +825,19 @@ impl eframe::App for App {
         {
             self.drop_worker = None;
         }
-        let sending = self.sending.as_ref().is_some_and(|job| !job.is_finished());
         // Before the snapshot, so an arrival is never paired with the older selection.
-        let occupied = node.slot.available_permits() == 0
-            || sending
-            || node.view.lock().unwrap().request.is_some();
+        let occupied =
+            node.slot.available_permits() == 0 || node.view.lock().unwrap().request.is_some();
         self.follow_later_launches(ctx, occupied);
         let state = {
             let view = node.view.lock().unwrap();
             let mut state = DesktopView::from(&*view);
-            state.busy = node.slot.available_permits() == 0 || sending;
+            state.busy = node.slot.available_permits() == 0;
             state
         };
         if self.page == Page::Send && !state.busy && state.request.is_none() {
             self.opened_files_waiting = false;
         }
-        self.activity
-            .take_if(|details| !details.belongs_to(&state.notice, sending));
         if !self.choosing()
             && std::mem::take(&mut self.advance_after_pick)
             && !state.files.is_empty()
@@ -884,7 +853,6 @@ impl eframe::App for App {
             self.trust_error = None;
             if request.is_some() {
                 self.connect = None;
-                self.activity = None;
             }
             self.request_code = request;
         }
@@ -1069,6 +1037,7 @@ fn save_interface_scale_to(path: &Path, scale: u16) -> anyhow::Result<()> {
     Ok(())
 }
 struct Incoming {
+    replacement: bool,
     name: String,
     files: Vec<crate::engine::Offer>,
     size: u64,
@@ -1081,13 +1050,11 @@ struct DesktopView {
     files: Vec<SelectedFile>,
     selection_notice: String,
     resumable: Vec<(String, String)>,
-    notice: String,
+    transfer: Option<Transfer>,
     ad: String,
     request: Option<Incoming>,
-    progress: Option<(u64, u64)>,
     code: String,
     completed: Option<PathBuf>,
-    paused: bool,
     busy: bool,
     trust_target: Option<EndpointAddr>,
     verify_sender: bool,
@@ -1100,27 +1067,21 @@ impl From<&View> for DesktopView {
             files: view.files.clone(),
             selection_notice: view.selection_notice.clone(),
             resumable: view.resumable.clone(),
-            notice: if view.notice.starts_with("Nearby discovery unavailable:") {
-                String::new()
-            } else {
-                view.notice.clone()
-            },
-            ad: if view.notice.starts_with("Nearby discovery unavailable:") {
-                view.notice.clone()
-            } else {
-                view.advertisement.clone()
-            },
+            transfer: view.transfer.clone(),
+            ad: view
+                .discovery_error
+                .clone()
+                .unwrap_or_else(|| view.advertisement.clone()),
             request: view.request.as_ref().map(|request| Incoming {
+                replacement: request.replacement,
                 name: request.offer.name.clone(),
                 files: request.files.clone(),
                 size: request.offer.size,
                 peer: request.peer,
                 code: request.code.clone(),
             }),
-            progress: view.progress,
             code: view.code.clone(),
             completed: view.completed.clone(),
-            paused: view.paused,
             busy: false,
             trust_target: view.trust_target.clone(),
             verify_sender: view.verify_sender.is_some(),

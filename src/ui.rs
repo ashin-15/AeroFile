@@ -1,8 +1,12 @@
 use crate::{
     AppCore,
     appearance::{paint_logo, size_label},
-    engine::{Offer, Peer, SelectedFile, invite, resolve},
+    engine::{
+        Direction, Failure, Job, Offer, Peer, Phase, SelectedFile, Target, Transfer, invite,
+        resolve,
+    },
     platform,
+    wording::{self, Tone},
 };
 use eframe::egui::{self, Color32, RichText};
 use std::{
@@ -71,13 +75,11 @@ struct Incoming {
     code: String,
 }
 
-struct Transfer {
-    status: String,
+struct Activity {
+    current: Option<Transfer>,
     resumable: Vec<(String, String)>,
-    progress: Option<(u64, u64)>,
     code: String,
     completed: Option<PathBuf>,
-    paused: bool,
     trust_target: Option<iroh::EndpointAddr>,
     verify_sender: bool,
 }
@@ -207,13 +209,11 @@ impl eframe::App for App {
                     code: r.code.clone(),
                 }),
                 v.selecting_destination,
-                Transfer {
-                    status: v.notice.clone(),
+                Activity {
+                    current: v.transfer.clone(),
                     resumable: v.resumable.clone(),
-                    progress: v.progress,
                     code: v.code.clone(),
                     completed: v.completed.clone(),
-                    paused: v.paused,
                     trust_target: v.trust_target.clone(),
                     verify_sender: v.verify_sender.is_some(),
                 },
@@ -299,25 +299,23 @@ impl eframe::App for App {
                         && (self.resolved.is_some() || !self.target.is_empty());
                     let send = primary_button(ui, label, enabled);
                     if send.clicked() {
-                        let paths = files.iter().map(|file| file.path.clone()).collect();
-                        let target = self.target.clone();
-                        let resolved = self.resolved.as_ref().map(|connection| {
-                            (connection.address.clone(), connection.compare_code)
-                        });
-                        let node = node.clone();
-                        self.core.rt.spawn(async move {
-                            let result = async {
-                                let (addr, compare_code) = match resolved {
-                                    Some(connection) => connection,
-                                    None => (resolve(&target).await?, false),
-                                };
-                                node.send_selection(addr, paths, compare_code).await
-                            }
-                            .await;
-                            if let Err(error) = result {
-                                node.note(format!("{error:#}"));
-                            }
-                        });
+                        let (target, verify) = match &self.resolved {
+                            Some(connection) => (
+                                Target::Address(connection.address.clone()),
+                                connection.compare_code,
+                            ),
+                            None => (Target::Route(self.target.clone()), false),
+                        };
+                        let job = Job::Send {
+                            target,
+                            device: self
+                                .recipient
+                                .clone()
+                                .unwrap_or_else(|| "the recipient".into()),
+                            paths: files.iter().map(|file| file.path.clone()).collect(),
+                            verify,
+                        };
+                        node.spawn(self.core.rt.handle(), job);
                         self.tab = Tab::Transfers;
                     }
                 });
@@ -586,90 +584,149 @@ impl App {
         });
     }
 
-    fn transfer_card(&self, ui: &mut egui::Ui, transfer: &Transfer) {
-        let node = &self.core.node;
-        let Transfer {
-            status,
-            resumable,
-            progress,
-            code,
-            completed,
-            paused,
-            trust_target,
-            verify_sender,
-        } = transfer;
-        crate::batch_actions(ui, &self.core.rt, node, resumable);
-        if resumable.is_empty()
-            && status.is_empty()
-            && progress.is_none()
-            && code.is_empty()
-            && completed.is_none()
-        {
+    fn forget_recipient(&mut self) {
+        self.recipient = None;
+        self.resolved = None;
+        self.target.clear();
+        self.tab = Tab::Send;
+    }
+
+    fn transfer_card(&mut self, ui: &mut egui::Ui, activity: &Activity) {
+        let node = self.core.node.clone();
+        // The result card already offers to start its own batch again.
+        let offered = activity
+            .current
+            .as_ref()
+            .filter(|transfer| wording::retry(transfer).is_some())
+            .and_then(|transfer| match &transfer.retry {
+                Some(Job::Resume(id)) => Some(id),
+                _ => None,
+            });
+        let resumable: Vec<_> = activity
+            .resumable
+            .iter()
+            .filter(|(id, _)| Some(id) != offered)
+            .cloned()
+            .collect();
+        if activity.current.is_none() && resumable.is_empty() && activity.completed.is_none() {
             secondary(ui, "No transfers yet");
             return;
         }
-        if !status.is_empty() || progress.is_some() || !code.is_empty() || *paused {
-            card(ui, |ui| {
-                if !status.is_empty() {
-                    if *paused {
-                        ui.colored_label(AMBER, status);
-                    } else if completed.is_some() && status == "Received and verified" {
-                        ui.colored_label(GREEN, status);
-                    } else {
-                        ui.label(status);
-                    }
-                }
-                if !code.is_empty() {
-                    ui.label(format!("Compare on both devices   {code}"));
-                    if *verify_sender {
-                        ui.horizontal_wrapped(|ui| {
-                            for (label, confirmed) in [("Codes match", true), ("Cancel", false)] {
-                                if ui.button(label).clicked()
-                                    && let Some(answer) =
-                                        node.view.lock().unwrap().verify_sender.take()
-                                {
-                                    let _ = answer.send(confirmed);
-                                }
-                            }
-                        });
-                    }
-                    if let Some(target) = trust_target
-                        && !*verify_sender
-                        && !node.trusted(target.id)
-                        && ui.button("Codes match · remember this device").clicked()
-                        && let Err(e) = node.remember_route(target)
-                    {
-                        node.note(e.to_string());
-                    }
-                }
-                if let Some((done, total)) = progress {
-                    ui.add(
-                        egui::ProgressBar::new(*done as f32 / (*total).max(1) as f32)
-                            .fill(BLUE)
-                            .desired_height(8.),
-                    );
-                    secondary(
-                        ui,
-                        format!("{} / {}", size_label(*done), size_label(*total)),
-                    );
-                }
-                if *paused && full_button(ui, "Continue on mobile data").clicked() {
-                    node.allow_meter();
-                }
-            });
+        if let Some(transfer) = &activity.current {
+            card(ui, |ui| self.current_transfer(ui, activity, transfer));
         }
-        if let Some(path) = completed {
+        crate::batch_actions(ui, &self.core.rt, &node, &resumable);
+        if let Some(path) = &activity.completed {
             card(ui, |ui| {
-                ui.label(bold("Completed", 15.));
+                ui.label(bold("Last received file", 15.));
                 if let Some((_, Some(name))) = &self.completed_file {
                     ui.label(bold(name, 16.));
                 }
                 if full_button(ui, "Open file").clicked()
                     && let Err(error) = platform::open(path)
                 {
-                    platform::report_error(node, error.to_string());
+                    platform::report_error(&node, error.to_string());
                 }
             });
+        }
+    }
+
+    fn current_transfer(&mut self, ui: &mut egui::Ui, activity: &Activity, transfer: &Transfer) {
+        let node = self.core.node.clone();
+        let (color, icon) = match wording::tone(transfer) {
+            Tone::Good => (GREEN, "\u{f00c}  "),
+            Tone::Attention => (AMBER, "\u{f071}  "),
+            Tone::Active => (CYAN, ""),
+        };
+        ui.add(
+            egui::Label::new(bold(format!("{icon}{}", wording::title(transfer)), 18.).color(color))
+                .wrap(),
+        );
+        ui.add(egui::Label::new(bold(wording::subject(transfer), 16.)).wrap());
+        if matches!(
+            transfer.phase,
+            Phase::Transferring | Phase::Paused | Phase::Confirming
+        ) {
+            let fraction = if transfer.total == 0 {
+                1.
+            } else {
+                transfer.done as f32 / transfer.total as f32
+            };
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .fill(BLUE)
+                    .desired_height(8.),
+            );
+            secondary(ui, wording::bytes(transfer));
+            if let Some(left) = transfer.time_left() {
+                secondary(ui, wording::time_left(left));
+            }
+        }
+        if let Some(detail) = wording::detail(transfer) {
+            secondary(ui, detail);
+        }
+        for (number, hint) in wording::hints(transfer).iter().enumerate() {
+            ui.label(format!("{}  {hint}", number + 1));
+        }
+        if !transfer.phase.ended() {
+            if !activity.code.is_empty() {
+                ui.label(format!("Compare on both devices   {}", activity.code));
+                if activity.verify_sender {
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, confirmed) in [("Codes match", true), ("Cancel", false)] {
+                            if ui.button(label).clicked()
+                                && let Some(answer) = node.view.lock().unwrap().verify_sender.take()
+                            {
+                                let _ = answer.send(confirmed);
+                            }
+                        }
+                    });
+                } else if let Some(target) = &activity.trust_target
+                    && !node.trusted(target.id)
+                    && ui.button("Codes match · remember this device").clicked()
+                    && let Err(error) = node.remember_route(target)
+                {
+                    platform::report_error(&node, error.to_string());
+                }
+            }
+            if transfer.phase == Phase::Paused
+                && full_button(ui, "Continue on mobile data").clicked()
+            {
+                node.allow_meter();
+            }
+            let label = match transfer.direction {
+                Direction::Send => "Stop sending",
+                Direction::Receive => "Stop receiving",
+            };
+            if full_button(ui, label).clicked() {
+                node.stop();
+            }
+            return;
+        }
+        if transfer.direction == Direction::Receive || node.slot.available_permits() == 0 {
+            return;
+        }
+        if let (Some(label), Some(job)) = (wording::retry(transfer), &transfer.retry)
+            && primary_button(ui, label, true).clicked()
+        {
+            node.spawn(self.core.rt.handle(), job.clone());
+        }
+        match &transfer.phase {
+            Phase::Saved => {
+                if primary_button(ui, "Send more files", true).clicked() {
+                    self.forget_recipient();
+                }
+            }
+            Phase::Failed(Failure::Unreachable) => {
+                if full_button(ui, "Choose another device").clicked() {
+                    self.forget_recipient();
+                }
+            }
+            _ => {
+                if full_button(ui, "Back to Send").clicked() {
+                    self.tab = Tab::Send;
+                }
+            }
         }
     }
 

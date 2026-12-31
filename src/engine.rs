@@ -13,9 +13,9 @@ use iroh_blobs::{
 use rusqlite::{Connection as Database, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -30,7 +30,10 @@ use tokio::{
 };
 
 mod batch;
+mod transfer;
 pub use batch::SelectedFile;
+pub use transfer::{Direction, Failure, Item, Job, Phase, Target, Transfer};
+use transfer::{Sources, short_id};
 
 const ALPN: &[u8] = b"aerofile/offer/1";
 const WINDOW: u64 = 1024 * 1024;
@@ -51,14 +54,17 @@ pub struct Request {
     pub peer: EndpointId,
     pub code: String,
     pub answer: oneshot::Sender<Option<PathBuf>>,
+    /// The first folder for this batch became unusable and another is needed.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub replacement: bool,
 }
 #[derive(Default)]
 pub struct View {
     pub nearby: BTreeMap<String, Peer>,
-    pub notice: String,
+    pub transfer: Option<Transfer>,
+    pub discovery_error: Option<String>,
     pub advertisement: String,
     pub request: Option<Request>,
-    pub progress: Option<(u64, u64)>,
     pub code: String,
     pub files: Vec<SelectedFile>,
     pub selection_notice: String,
@@ -68,7 +74,6 @@ pub struct View {
     #[cfg(target_os = "android")]
     pub android_error: Option<String>,
     pub completed: Option<PathBuf>,
-    pub paused: bool,
     pub selecting_destination: bool,
     pub trust_target: Option<EndpointAddr>,
     pub verify_sender: Option<oneshot::Sender<bool>>,
@@ -85,7 +90,16 @@ pub struct Engine {
     incoming: FsStore,
     meter: watch::Sender<bool>,
     consent: tokio::sync::Notify,
-    stop_job: tokio::sync::Notify,
+    stop: watch::Sender<Option<Stop>>,
+    /// The connection of the current transfer, closed on stop.
+    live: Mutex<Option<Connection>>,
+    batches: Mutex<HashMap<String, Sources>>,
+}
+#[derive(Clone, Copy)]
+enum Stop {
+    User,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    System,
 }
 pub fn invite(addr: &EndpointAddr) -> String {
     let mut url = url::Url::parse("aerofile://pair").unwrap();
@@ -188,25 +202,36 @@ impl Engine {
         }
         let key: [u8; 32] =
             db.query_row("SELECT key FROM identity WHERE id=1", [], |row| row.get(0))?;
-        let builder = Endpoint::builder(presets::Minimal)
-            .secret_key(SecretKey::from_bytes(&key))
-            .relay_mode(mode)
-            .alpns(vec![ALPN.into(), batch::ALPN.into()]);
-        let ep = match local_port {
-            Some(port) => builder.bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))?,
-            None => builder.clear_ip_transports(),
-        }
-        .bind()
-        .await?;
-        let port = ep
-            .bound_sockets()
-            .iter()
-            .find(|addr| addr.is_ipv4())
-            .map_or(0, SocketAddr::port);
-        let lookup = if port != 0 {
-            Some(TcpListener::bind(("0.0.0.0", port)).await?)
-        } else {
-            None
+        let (ep, port, lookup) = loop {
+            let builder = Endpoint::builder(presets::Minimal)
+                .secret_key(SecretKey::from_bytes(&key))
+                .relay_mode(mode.clone())
+                .alpns(vec![ALPN.into(), batch::ALPN.into()]);
+            let ep = match local_port {
+                Some(port) => builder.bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))?,
+                None => builder.clear_ip_transports(),
+            }
+            .bind()
+            .await?;
+            let port = ep
+                .bound_sockets()
+                .iter()
+                .find(|addr| addr.is_ipv4())
+                .map_or(0, SocketAddr::port);
+            if port == 0 {
+                break (ep, port, None);
+            }
+            match TcpListener::bind(("0.0.0.0", port)).await {
+                Ok(lookup) => break (ep, port, Some(lookup)),
+                // Address lookup shares the UDP port's number. When the system chose that
+                // number it can already be taken on TCP, so ask for another one.
+                Err(error)
+                    if local_port == Some(0) && error.kind() == std::io::ErrorKind::AddrInUse =>
+                {
+                    ep.close().await
+                }
+                Err(error) => return Err(error.into()),
+            }
         };
         let incoming = FsStore::load(root.join("incoming")).await?;
         let node = Arc::new(Self {
@@ -220,7 +245,9 @@ impl Engine {
             incoming,
             meter: watch::channel(false).0,
             consent: Default::default(),
-            stop_job: Default::default(),
+            stop: watch::channel(None).0,
+            live: Default::default(),
+            batches: Default::default(),
         });
         node.expire_batches()?;
         node.refresh_batches()?;
@@ -252,18 +279,18 @@ impl Engine {
                 let n = n.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = async {
+                    let result = async {
                         let conn = timeout(Duration::from_secs(10), incoming).await??;
+                        n.track(&conn);
                         if conn.alpn() == batch::ALPN {
                             n.receive_batch(conn).await
                         } else {
                             n.receive(conn).await
                         }
                     }
-                    .await
-                    {
-                        n.note(format!("{e:#}"));
-                    }
+                    .await;
+                    // A connection that never offered anything leaves the last result on screen.
+                    n.finish(&result);
                 });
             }
         });
@@ -271,10 +298,28 @@ impl Engine {
     }
     fn try_slot(self: Arc<Self>) -> Result<Slot> {
         self.slot.try_acquire()?.forget();
+        self.stop.send_replace(None);
         Ok(Slot(self))
     }
-    pub fn note(&self, text: impl Into<String>) {
-        self.view.lock().unwrap().notice = text.into();
+    fn device_label(&self, id: EndpointId) -> String {
+        let view = self.view.lock().unwrap();
+        view.nearby
+            .values()
+            .find(|peer| peer.addr.id == id)
+            .map_or_else(|| short_id(id), |peer| peer.name.clone())
+    }
+    fn incoming_transfer(&self, peer: EndpointId, files: &[Offer]) {
+        let files = files
+            .iter()
+            .map(|file| Item {
+                name: file.name.clone(),
+                size: file.size,
+                path: None,
+            })
+            .collect();
+        // The receiver is shown the code, not a name the sender claims for itself.
+        self.view.lock().unwrap().transfer =
+            Some(Transfer::new(Direction::Receive, short_id(peer), files));
     }
     #[cfg(target_os = "android")]
     pub fn metering(&self, value: bool) {
@@ -338,27 +383,19 @@ impl Engine {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
     }
-    #[cfg(target_os = "android")]
-    pub fn interrupt_job(&self) {
-        self.stop_job.notify_waiters();
-    }
     async fn network_gate(&self, allowed: &mut bool) -> Result<()> {
         if *allowed {
             return Ok(());
         }
         let mut meter = self.meter.subscribe();
+        let mut paused = false;
         while *meter.borrow_and_update() {
-            {
-                let mut view = self.view.lock().unwrap();
-                view.paused = true;
-                view.notice = "Paused on metered data".into();
-            }
+            paused = true;
+            self.phase(Phase::Paused);
             tokio::select! {_=self.consent.notified()=>{*allowed=true;break},result=meter.changed()=>{result?;}}
         }
-        let mut view = self.view.lock().unwrap();
-        if view.paused {
-            view.paused = false;
-            view.notice = "Transferring".into();
+        if paused {
+            self.phase(Phase::Transferring);
         }
         Ok(())
     }
@@ -380,27 +417,27 @@ impl Engine {
         let size = offer.size;
         let hash = offer.hash;
         let (answer, decision) = oneshot::channel();
+        self.incoming_transfer(peer, std::slice::from_ref(&offer));
         self.view.lock().unwrap().request = Some(Request {
             offer,
             files: Vec::new(),
             peer,
             code: code(&conn)?,
             answer,
+            replacement: false,
         });
         let chosen = tokio::select! {r=decision=>r?,_=conn.closed()=>bail!("Sender disconnected")};
         let Some(path) = chosen else {
+            self.phase(Phase::Declined);
             reply.write_all(b"declined").await?;
             reply.finish()?;
             conn.closed().await;
             return Ok(());
         };
-        let stop = self.stop_job.notified();
         #[cfg(target_os = "android")]
         crate::platform::job()?;
-        tokio::select! {
-            result = self.download(&conn, peer, hash, size, path, &mut reply) => result,
-            _ = stop => bail!("Android stopped the transfer. Send the same file again to resume."),
-        }
+        self.download(&conn, peer, hash, size, path, &mut reply)
+            .await
     }
     async fn download(
         &self,
@@ -412,13 +449,14 @@ impl Engine {
         reply: &mut iroh::endpoint::SendStream,
     ) -> Result<()> {
         let mut allowed = false;
-        self.note("Receiving");
+        self.phase(Phase::Transferring);
+        self.progress(0, 0);
         // Request bounded windows so either end can withhold the next payload on a metered route.
         for offset in (0..size.max(1)).step_by(WINDOW as usize) {
-            self.view.lock().unwrap().progress = Some((offset, size));
             tokio::select! {
                 result = self.network_gate(&mut allowed) => result?,
-                _ = conn.closed() => bail!("Sender disconnected. Ask them to send the same file to resume."),
+                _ = conn.closed() => bail!("Sender disconnected"),
+                _ = self.stopped() => bail!("Transfer stopped"),
             }
             let end = offset.saturating_add(WINDOW).min(size);
             let request = if size == 0 {
@@ -430,17 +468,22 @@ impl Engine {
                 )
             };
             let local = self.incoming.remote().local_for_request(request).await?;
+            let mut moved = 0;
             if !local.is_complete() {
-                self.incoming
-                    .remote()
-                    .execute_get(conn.clone(), local.missing())
-                    .await?;
+                tokio::select! {
+                    result = self.incoming.remote().execute_get(conn.clone(), local.missing()) => { result?; }
+                    _ = self.stopped() => bail!("Transfer stopped"),
+                }
+                moved = end - offset;
             }
+            self.progress(end, moved);
         }
-        self.view.lock().unwrap().progress = Some((size, size));
         let temp = crate::platform::staging_dir(&path, &self.root)?;
         let verified = temp.path().join("verified");
-        self.incoming.export(hash, &verified).await?;
+        tokio::select! {
+            result = self.incoming.export(hash, &verified) => { result?; }
+            _ = self.stopped() => bail!("Transfer stopped"),
+        }
         ensure!(
             verified.metadata()?.len() == size,
             "Offered file size differs from verified size"
@@ -456,41 +499,84 @@ impl Engine {
             ],
         )?;
         self.view.lock().unwrap().completed = Some(path);
-        self.note("Received and verified");
+        self.saved();
         reply.write_all(b"saved").await?;
         reply.finish()?;
         conn.closed().await;
         Ok(())
     }
+    #[cfg(test)]
     pub async fn send(
         self: &Arc<Self>,
         addr: EndpointAddr,
         path: PathBuf,
         manual_address: bool,
     ) -> Result<()> {
-        let _slot = self
-            .clone()
-            .try_slot()
-            .context("Another transfer is active")?;
-        let stop = self.stop_job.notified();
-        #[cfg(target_os = "android")]
-        crate::platform::job()?;
-        tokio::select! {
-            result = self.send_file(addr, path, manual_address) => result,
-            _ = stop => bail!("Android stopped the transfer. Send the same file again to resume."),
+        self.perform(Job::Send {
+            device: short_id(addr.id),
+            target: Target::Address(addr),
+            paths: vec![path],
+            verify: manual_address,
+        })
+        .await
+    }
+    async fn execute(&self, job: Job) -> Result<()> {
+        match job {
+            Job::Send {
+                target,
+                device,
+                paths,
+                verify,
+            } => {
+                #[cfg(target_os = "android")]
+                crate::platform::job()?;
+                match paths.as_slice() {
+                    [path] => self.send_file(target, path, verify).await,
+                    _ => self.prepare_batch(target, device, paths, verify).await,
+                }
+            }
+            Job::Resume(id) => self.resume(id).await,
         }
     }
-    async fn send_file(
-        &self,
-        addr: EndpointAddr,
-        path: PathBuf,
-        manual_address: bool,
-    ) -> Result<()> {
+    /// Turns a target into an address, adding any fresh routes discovery has for it.
+    async fn locate(&self, target: Target) -> Result<EndpointAddr> {
+        let mut addr = match target {
+            Target::Address(addr) => addr,
+            Target::Route(route) => resolve(&route).await?,
+        };
+        if let Some(peer) = self
+            .view
+            .lock()
+            .unwrap()
+            .nearby
+            .values()
+            .find(|peer| peer.addr.id == addr.id)
+        {
+            addr.addrs.extend(peer.addr.addrs.iter().cloned());
+        }
+        Ok(addr)
+    }
+    async fn connect(&self, addr: EndpointAddr, alpn: &[u8]) -> Result<Connection> {
+        let conn = timeout(Duration::from_secs(20), self.ep.connect(addr, alpn))
+            .await
+            .context("Could not reach the recipient")??;
+        self.track(&conn);
+        Ok(conn)
+    }
+    async fn confirm_code(&self, conn: &Connection) -> Result<bool> {
+        let (confirm, decision) = oneshot::channel();
+        self.phase(Phase::Comparing);
+        self.view.lock().unwrap().verify_sender = Some(confirm);
+        Ok(tokio::select! {
+            answer = timeout(Duration::from_secs(180), decision) => answer??,
+            _ = conn.closed() => false,
+        })
+    }
+    async fn send_file(&self, target: Target, path: &Path, manual_address: bool) -> Result<()> {
         let mut allowed = false;
-        self.note("Preparing file");
         let scratch = tempfile::tempdir_in(&self.root)?;
         let store = FsStore::load(scratch.path()).await?;
-        let tag = store.add_path(&path).await?;
+        let tag = store.add_path(path).await?;
         let offer = Offer {
             name: path
                 .file_name()
@@ -500,10 +586,13 @@ impl Engine {
             size: path.metadata()?.len(),
             hash: tag.hash,
         };
-        self.note("Connecting to recipient");
-        let conn = timeout(Duration::from_secs(20), self.ep.connect(addr.clone(), ALPN))
-            .await
-            .context("Could not reach the recipient. Check receiving mode or try their current invitation.")??;
+        self.update(|transfer| {
+            transfer.total = offer.size;
+            transfer.files[0].size = offer.size;
+        });
+        self.phase(Phase::Connecting);
+        let addr = self.locate(target).await?;
+        let conn = self.connect(addr.clone(), ALPN).await?;
         {
             let mut view = self.view.lock().unwrap();
             view.code = code(&conn)?;
@@ -512,22 +601,13 @@ impl Engine {
         let (mut stream, mut reply) = conn.open_bi().await?;
         stream.write_all(&serde_json::to_vec(&offer)?).await?;
         stream.finish()?;
-        if manual_address && !self.trusted(conn.remote_id()) {
-            let (confirm, decision) = oneshot::channel();
-            self.view.lock().unwrap().verify_sender = Some(confirm);
-            let confirmed = tokio::select! {
-                answer = timeout(Duration::from_secs(180), decision) => answer??,
-                _ = conn.closed() => false,
-            };
-            if !confirmed {
-                conn.close(1u32.into(), b"unverified");
-                bail!("Pairing was cancelled");
-            }
+        if manual_address && !self.trusted(conn.remote_id()) && !self.confirm_code(&conn).await? {
+            conn.close(1u32.into(), b"unverified");
+            bail!("Pairing was cancelled");
         }
-        self.note("Waiting for recipient to accept and save");
+        self.phase(Phase::Waiting);
         let mut receipt = Box::pin(reply.read_to_end(64));
         let result: Result<Vec<u8>> = async {
-            let mut bytes_sent = 0;
             loop {
                 let mut pair = tokio::select! {
                     response=&mut receipt=>break Ok(response?),
@@ -536,29 +616,30 @@ impl Engine {
                 let BlobRequest::Get(req) = pair.read_request().await? else {
                     bail!("Unexpected file request")
                 };
-                let bytes = requested_bytes(&req, &offer)?;
-                self.view.lock().unwrap().progress = Some((bytes_sent, offer.size));
+                let (bytes, end) = requested_bytes(&req, &offer)?;
                 tokio::select! {
                     result = self.network_gate(&mut allowed) => result?,
                     _ = conn.closed() => bail!("Recipient disconnected"),
                 }
-                self.note("Sending");
+                // The recipient asks only for what it lacks, so earlier bytes are already there.
+                self.progress(end.saturating_sub(bytes), 0);
                 provider::handle_get(pair, (*store).clone(), req).await?;
-                bytes_sent = (bytes_sent + bytes).min(offer.size);
+                self.progress(end, bytes.min(end));
             }
         }
         .await;
-        conn.close(0u32.into(), b"finished");
-        store.shutdown().await?;
         match result?.as_slice() {
-            b"saved" => self.note("Recipient saved and verified the file"),
-            b"declined" => self.note("Recipient declined"),
+            b"saved" => self.saved(),
+            b"declined" => self.phase(Phase::Declined),
             _ => bail!("Recipient did not confirm saving"),
         }
+        conn.close(0u32.into(), b"finished");
+        store.shutdown().await?;
         Ok(())
     }
 }
-fn requested_bytes(req: &GetRequest, offer: &Offer) -> Result<u64> {
+/// Returns the size of a requested window and the file offset where it ends.
+fn requested_bytes(req: &GetRequest, offer: &Offer) -> Result<(u64, u64)> {
     ensure!(
         req.hash == offer.hash && req.ranges.is_blob(),
         "Unexpected content request"
@@ -571,7 +652,7 @@ fn requested_bytes(req: &GetRequest, offer: &Offer) -> Result<u64> {
         .1;
     let limit = ChunkNum(offer.size.div_ceil(1024));
     Ok(if offer.size == 0 {
-        0
+        (0, 0)
     } else {
         let within_file: ChunkRanges = requested.intersection(&ChunkRanges::from(..limit));
         ensure!(
@@ -593,7 +674,17 @@ fn requested_bytes(req: &GetRequest, offer: &Offer) -> Result<u64> {
             chunks <= WINDOW / 1024,
             "Requested range exceeds transfer window"
         );
-        chunks * 1024
+        let end = within_file
+            .iter()
+            .map(|range| match range {
+                range_collections::range_set::RangeSetRange::Range(range) => range.end.0,
+                range_collections::range_set::RangeSetRange::RangeFrom(_) => {
+                    unreachable!("Bounded by file size")
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        (chunks * 1024, (end * 1024).min(offer.size))
     })
 }
 struct Slot(Arc<Engine>);
@@ -604,8 +695,6 @@ impl Drop for Slot {
         v.selecting_destination = false;
         v.trust_target = None;
         v.verify_sender = None;
-        v.progress = None;
-        v.paused = false;
         v.code.clear();
         self.0.slot.add_permits(1);
     }
@@ -666,7 +755,16 @@ mod tests {
         receiver.meter.send_replace(true);
         req.answer.send(Some(target.clone())).unwrap();
         timeout(Duration::from_secs(5), async {
-            while !receiver.view.lock().unwrap().paused {
+            while receiver
+                .view
+                .lock()
+                .unwrap()
+                .transfer
+                .as_ref()
+                .unwrap()
+                .phase
+                != Phase::Paused
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -675,7 +773,10 @@ mod tests {
         receiver.allow_meter();
         timeout(Duration::from_secs(20), task).await???;
         assert_eq!(std::fs::read(target)?, bytes);
-        assert!(sender.view.lock().unwrap().notice.contains("verified"));
+        assert_eq!(
+            sender.view.lock().unwrap().transfer.as_ref().unwrap().phase,
+            Phase::Saved
+        );
         sender.ep.close().await;
         receiver.ep.close().await;
         Ok(())

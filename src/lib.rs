@@ -9,6 +9,7 @@ mod instance;
 mod platform;
 #[cfg(target_os = "android")]
 mod ui;
+mod wording;
 use anyhow::Result;
 use std::sync::Arc;
 struct AppCore {
@@ -21,7 +22,10 @@ impl AppCore {
         let rt = tokio::runtime::Runtime::new()?;
         let node = rt.block_on(engine::Engine::start(platform::root()?, Default::default()))?;
         let discovery = platform::Discovery::start(node.clone())
-            .map_err(|e| node.note(format!("Nearby discovery unavailable: {e}")))
+            .map_err(|e| {
+                node.view.lock().unwrap().discovery_error =
+                    Some(format!("Nearby discovery unavailable: {e}"))
+            })
             .ok();
         Ok(Arc::new(Self {
             node,
@@ -111,18 +115,11 @@ fn batch_actions(
                     .add_enabled(idle, eframe::egui::Button::new(label))
                     .clicked()
                 {
-                    let id = id.clone();
-                    let node = node.clone();
-                    rt.spawn(async move {
-                        let result = if resume {
-                            node.resume_batch(id).await
-                        } else {
-                            node.discard_batch(&id)
-                        };
-                        if let Err(error) = result {
-                            node.note(format!("{error:#}"));
-                        }
-                    });
+                    if resume {
+                        node.spawn(rt.handle(), engine::Job::Resume(id.clone()));
+                    } else if let Err(error) = node.discard_batch(id) {
+                        platform::report_error(node, format!("{error:#}"));
+                    }
                 }
             }
         });
