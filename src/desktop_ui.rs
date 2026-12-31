@@ -90,6 +90,24 @@ enum Recipient {
     },
 }
 
+/// Where a send goes, whether it compares codes first, and the name to remember.
+fn destination(
+    recipient: &Recipient,
+    peers: &[crate::engine::Peer],
+) -> Option<(Target, bool, Option<String>)> {
+    Some(match recipient {
+        Recipient::Nearby(addr) => {
+            let peer = peers.iter().find(|peer| peer.addr.id == addr.id)?;
+            (Target::Address(peer.addr.clone()), false, None)
+        }
+        // Skipped while the device stays remembered; a retry after Forget compares.
+        Recipient::Remembered(route) => (Target::Route(route.clone()), true, None),
+        Recipient::Manual { addr, verify, name } => {
+            (Target::Address(addr.clone()), *verify, name.clone())
+        }
+    })
+}
+
 struct ConnectionResult {
     addr: EndpointAddr,
     verify: bool,
@@ -414,13 +432,14 @@ impl App {
         for peer in &state.peers {
             let selected =
                 matches!(&self.recipient,Some(Recipient::Nearby(a)) if a.id==peer.addr.id);
+            let label = node.nearby_label(peer);
             if ui
-                .push_id(peer.addr.id, |ui| device_row(ui, &peer.name, selected))
+                .push_id(peer.addr.id, |ui| device_row(ui, &label, selected))
                 .inner
                 .activated(ui)
             {
                 self.recipient = Some(Recipient::Nearby(peer.addr.clone()));
-                self.selected_name.clone_from(&peer.name);
+                self.selected_name = label;
                 self.review();
             }
         }
@@ -461,17 +480,8 @@ impl App {
         let Some(recipient) = &self.recipient else {
             return;
         };
-        let (target, verify, name) = match recipient {
-            Recipient::Nearby(addr) => {
-                let Some(peer) = state.peers.iter().find(|peer| peer.addr.id == addr.id) else {
-                    return;
-                };
-                (Target::Address(peer.addr.clone()), false, None)
-            }
-            Recipient::Remembered(route) => (Target::Route(route.clone()), false, None),
-            Recipient::Manual { addr, verify, name } => {
-                (Target::Address(addr.clone()), *verify, name.clone())
-            }
+        let Some((target, verify, name)) = destination(recipient, &state.peers) else {
+            return;
         };
         let job = Job::Send {
             target,
@@ -695,7 +705,7 @@ impl App {
                         self.forget(node, &device);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(bold(&device.label, 13.)).truncate());
+                        ui.add(egui::Label::new(bold(&device.label, 13.)).wrap());
                     });
                 });
             });
@@ -716,6 +726,18 @@ impl App {
             Some(Recipient::Manual { addr, .. }) => addr.id.to_string() == device.id,
             _ => false,
         };
+        if let Some(Recipient::Nearby(addr)) = &self.recipient {
+            let view = node.view.lock().unwrap();
+            let peer = view
+                .nearby
+                .values()
+                .find(|peer| peer.addr.id == addr.id)
+                .cloned();
+            drop(view);
+            if let Some(peer) = peer {
+                self.selected_name = node.nearby_label(&peer);
+            }
+        }
         if chosen {
             self.recipient = None;
             if self.step == Step::Review {
@@ -1350,6 +1372,27 @@ fn make_qr(ctx: &egui::Context, token: &str) -> Option<egui::TextureHandle> {
         }
     }
     Some(ctx.load_texture("desktop_invitation", image, egui::TextureOptions::NEAREST))
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+
+    // Forget must also reach a failed send's retry and a batch waiting to resume.
+    #[test]
+    fn a_remembered_recipient_is_checked_again_and_a_nearby_one_is_not() {
+        let id = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let peer = crate::engine::Peer {
+            name: "Pixel 9".into(),
+            addr: EndpointAddr::new(id),
+        };
+        let compares = |recipient| {
+            destination(&recipient, std::slice::from_ref(&peer)).map(|(_, verify, _)| verify)
+        };
+        let route = crate::engine::invite(&peer.addr);
+        assert_eq!(compares(Recipient::Remembered(route)), Some(true));
+        assert_eq!(compares(Recipient::Nearby(peer.addr.clone())), Some(false));
+    }
 }
 
 #[cfg(test)]

@@ -71,6 +71,7 @@ impl Engine {
             &timeout(Duration::from_secs(10), hello.read_to_end(1024)).await??,
         )?;
         let (decline, declined) = oneshot::channel();
+        self.learn_name(conn.remote_id(), hello.from.as_deref())?;
         let device = self.identify(conn.remote_id(), hello.from.as_deref());
         let code = code(conn)?;
         self.view.lock().unwrap().pairing = Some(Pairing {
@@ -128,8 +129,13 @@ mod tests {
 
     /// An endpoint that speaks only the protocols of the version before this one.
     async fn older() -> Result<Endpoint> {
+        recipient(crate::engine::ALPN).await
+    }
+
+    /// An endpoint that accepts one protocol and sees everything sent to it.
+    async fn recipient(alpn: &[u8]) -> Result<Endpoint> {
         Ok(Endpoint::builder(presets::Minimal)
-            .alpns(vec![crate::engine::ALPN.into()])
+            .alpns(vec![alpn.into()])
             .relay_mode(RelayMode::Disabled)
             .bind_addr("127.0.0.1:0")?
             .bind()
@@ -142,7 +148,6 @@ mod tests {
             .fold(EndpointAddr::new(ep.id()), EndpointAddr::with_ip_addr)
     }
 
-    // AeroFile plan, piece 3: hold back file names until codes match when both apps are updated.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn files_stay_unnamed_until_the_sender_confirms_the_codes() -> Result<()> {
         let pair = Pair::new().await?;
@@ -181,7 +186,58 @@ mod tests {
         Ok(())
     }
 
-    // AeroFile plan, piece 3: a recipient can turn a sender away before learning anything more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_the_senders_name_is_on_the_wire_before_the_codes_match() -> Result<()> {
+        let pair = Pair::new().await?;
+        call(&pair.sender, "Studio laptop");
+        let one = pair.select("one");
+        let two = pair.select("two");
+        for (alpn, paths) in [(ALPN, vec![one.clone()]), (BATCH_ALPN, vec![one, two])] {
+            for matching in [false, true] {
+                let ep = recipient(alpn).await?;
+                let job = Job::Send {
+                    target: Target::Address(local(&ep)),
+                    device: "Studio".into(),
+                    name: None,
+                    paths: paths.clone(),
+                    verify: true,
+                };
+                pair.sender.spawn(&tokio::runtime::Handle::current(), job);
+                let conn = timeout(Duration::from_secs(10), ep.accept())
+                    .await?
+                    .context("no connection")?
+                    .await?;
+                let mut hello = timeout(Duration::from_secs(10), conn.accept_uni()).await??;
+                assert_eq!(
+                    hello.read_to_end(1024).await?,
+                    br#"{"from":"Studio laptop"}"#
+                );
+                let confirm = confirmation(&pair.sender).await;
+                // Long enough for anything else already on its way to have arrived.
+                let early = Duration::from_millis(500);
+                assert!(timeout(early, conn.accept_bi()).await.is_err());
+                assert!(timeout(early, conn.accept_uni()).await.is_err());
+                confirm.send(matching).unwrap();
+                let offered = timeout(Duration::from_secs(10), conn.accept_bi()).await?;
+                if matching {
+                    let (_reply, mut stream) = offered?;
+                    let mut start = vec![0; 16];
+                    stream.read_exact(&mut start).await?;
+                } else {
+                    assert!(offered.is_err());
+                }
+                conn.close(0u32.into(), b"done");
+                timeout(Duration::from_secs(10), async {
+                    while pair.sender.slot.available_permits() == 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn declining_before_the_codes_match_sends_nothing() -> Result<()> {
         let pair = Pair::new().await?;
@@ -195,7 +251,7 @@ mod tests {
         Ok(())
     }
 
-    // AeroFile plan, piece 3: older receivers wait ten seconds, so they keep today's order.
+    // Older recipients wait only ten seconds for the offer, so it cannot be held from them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_older_recipient_gets_the_offer_while_codes_are_compared() -> Result<()> {
         let pair = Pair::new().await?;
@@ -229,7 +285,6 @@ mod tests {
         Ok(())
     }
 
-    // AeroFile plan, piece 3: an older sender has no name to show and gets today's order.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_older_sender_is_shown_without_a_name() -> Result<()> {
         let pair = Pair::new().await?;
@@ -252,7 +307,6 @@ mod tests {
         Ok(())
     }
 
-    // AeroFile plan, piece 3: a lookalike name, then forget and reconnect.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn only_a_remembered_device_keeps_its_name_unmarked_until_forgotten() -> Result<()> {
         let pair = Pair::new().await?;
@@ -314,7 +368,40 @@ mod tests {
         Ok(())
     }
 
-    // The captain chose no code step for a nearby device: the file list goes straight away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discovery_names_are_marked_and_namesakes_are_told_apart() -> Result<()> {
+        let pair = Pair::new().await?;
+        let node = &pair.sender;
+        let [first, second] = [1, 2].map(|seed| SecretKey::from_bytes(&[seed; 32]).public());
+        let nearby = |id| Peer {
+            name: "Pixel 9".into(),
+            addr: EndpointAddr::new(id),
+        };
+        assert_eq!(node.nearby_label(&nearby(first)), "Pixel 9 (new)");
+
+        // Remembered before names were stored, so only discovery names it.
+        node.db
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO trusted VALUES(?)", [first.to_string()])?;
+        assert_eq!(node.nearby_label(&nearby(first)), "Pixel 9 (new)");
+
+        node.remember_route(&EndpointAddr::new(first), Some("Pixel 9"))?;
+        assert_eq!(node.nearby_label(&nearby(first)), "Pixel 9");
+        node.remember_route(&EndpointAddr::new(second), Some("Pixel 9"))?;
+        let ids = [first, second].map(|id| id.to_string()[..12].to_owned());
+        assert_eq!(
+            node.nearby_label(&nearby(first)),
+            format!("Pixel 9 ({})", ids[0])
+        );
+        let mut labels: Vec<_> = node.remembered()?.into_iter().map(|d| d.label).collect();
+        labels.sort();
+        let mut wanted = ids.map(|id| format!("Pixel 9 ({id})"));
+        wanted.sort();
+        assert_eq!(labels, wanted);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unverified_send_names_its_files_without_waiting() -> Result<()> {
         let pair = Pair::new().await?;
@@ -328,7 +415,6 @@ mod tests {
         Ok(())
     }
 
-    // AeroFile plan, piece 3: show names for a device reached by address or invitation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_address_and_an_invitation_both_carry_the_name() -> Result<()> {
         let pair = Pair::new().await?;

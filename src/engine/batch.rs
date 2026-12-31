@@ -405,7 +405,7 @@ impl Engine {
         Sources {
             device: route.map_or_else(
                 || "the recipient".into(),
-                |id| self.identify(id, None).name(),
+                |id| self.identify(id, None).label(),
             ),
             files,
         }

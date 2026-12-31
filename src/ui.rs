@@ -89,6 +89,8 @@ struct Activity {
 pub struct App {
     core: Arc<AppCore>,
     target: String,
+    /// `target` came from the remembered list, not from discovery.
+    target_remembered: bool,
     invitation_qr: Option<(String, qrcode::QrCode)>,
     device_name: Option<String>,
     completed_file: Option<(PathBuf, Option<String>)>,
@@ -165,6 +167,7 @@ impl App {
         Self {
             core,
             target: String::new(),
+            target_remembered: false,
             invitation_qr: None,
             device_name: platform::device_name(),
             completed_file: None,
@@ -311,7 +314,12 @@ impl eframe::App for App {
                                 connection.compare_code,
                                 connection.name.clone(),
                             ),
-                            None => (Target::Route(self.target.clone()), false, None),
+                            // A remembered device skips the codes only while it stays remembered.
+                            None => (
+                                Target::Route(self.target.clone()),
+                                self.target_remembered,
+                                None,
+                            ),
                         };
                         let job = Job::Send {
                             target,
@@ -443,16 +451,14 @@ impl App {
             }
             for peer in peers {
                 let token = invite(&peer.addr);
-                if peer_button(
-                    ui,
-                    self.resolved.is_none() && self.target == token,
-                    &peer.name,
-                )
-                .clicked()
+                let label = node.nearby_label(&peer);
+                if peer_button(ui, self.resolved.is_none() && self.target == token, &label)
+                    .clicked()
                 {
                     self.resolved = None;
                     self.target = token;
-                    self.recipient = Some(peer.name);
+                    self.target_remembered = false;
+                    self.recipient = Some(label);
                     self.resolving = None;
                 }
             }
@@ -461,31 +467,36 @@ impl App {
                 ui.collapsing("Remembered devices", |ui| {
                     for device in &self.remembered {
                         ui.push_id(&device.id, |ui| {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Forget").clicked() {
-                                        forgotten = Some(device.clone());
-                                    }
-                                    // A device that only ever sent here cannot be sent to.
-                                    let Some(route) = &device.route else {
-                                        ui.with_layout(
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                ui.add(egui::Label::new(&device.label).truncate());
-                                            },
-                                        );
-                                        return;
-                                    };
-                                    let selected = self.resolved.is_none() && self.target == *route;
-                                    if peer_button(ui, selected, &device.label).clicked() {
-                                        self.resolved = None;
-                                        self.target = route.clone();
-                                        self.recipient = Some(device.label.clone());
-                                        self.resolving = None;
-                                    }
-                                },
-                            );
+                            // A bare right-to-left layout would claim the whole remaining height.
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Forget").clicked() {
+                                            forgotten = Some(device.clone());
+                                        }
+                                        // A device that only ever sent here cannot be sent to.
+                                        let Some(route) = &device.route else {
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(egui::Label::new(&device.label).wrap());
+                                                },
+                                            );
+                                            return;
+                                        };
+                                        let selected =
+                                            self.resolved.is_none() && self.target == *route;
+                                        if peer_button(ui, selected, &device.label).clicked() {
+                                            self.resolved = None;
+                                            self.target = route.clone();
+                                            self.target_remembered = true;
+                                            self.recipient = Some(device.label.clone());
+                                            self.resolving = None;
+                                        }
+                                    },
+                                );
+                            });
                         });
                     }
                 });
@@ -510,10 +521,22 @@ impl App {
         self.remembered.retain(|other| other.id != device.id);
         let chosen = match &self.resolved {
             Some(connection) => connection.address.id.to_string() == device.id,
-            None => device.route.as_deref() == Some(self.target.as_str()),
+            None => self.target_remembered && device.route.as_deref() == Some(self.target.as_str()),
         };
         if chosen {
             self.forget_recipient();
+        } else if self.resolved.is_none() && !self.target_remembered {
+            // A nearby selection stays, but its name is no longer a confirmed one.
+            let view = node.view.lock().unwrap();
+            let peer = view
+                .nearby
+                .values()
+                .find(|peer| invite(&peer.addr) == self.target)
+                .cloned();
+            drop(view);
+            if let Some(peer) = peer {
+                self.recipient = Some(node.nearby_label(&peer));
+            }
         }
     }
 
@@ -911,8 +934,7 @@ fn file_size_row(ui: &mut egui::Ui, name: &str, size: u64) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             secondary(ui, size_label(size));
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(name).truncate())
-                    .on_hover_text(name);
+                ui.add(egui::Label::new(name).wrap());
             });
         });
     });
@@ -1092,7 +1114,7 @@ fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn peer_button(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
-    let mut button = egui::Button::selectable(selected, label);
+    let mut button = egui::Button::selectable(selected, label).wrap();
     if selected {
         button = button
             .fill(CONTROL)

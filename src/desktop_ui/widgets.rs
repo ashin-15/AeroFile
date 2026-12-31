@@ -145,7 +145,7 @@ pub(super) fn device_row(ui: &mut Ui, name: &str, selected: bool) -> Response {
     ))
     .fill(if selected { SELECTED } else { PANEL })
     .stroke(Stroke::new(1.0_f32, if selected { FOCUS } else { BORDER }))
-    .truncate();
+    .wrap();
     ui.add_sized([ui.available_width(), 54.], button)
         .on_hover_text(name)
 }

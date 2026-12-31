@@ -63,12 +63,17 @@ pub fn code(code: &str) -> String {
 
 pub fn request_title(from: &Device, files: usize) -> String {
     let plural = if files == 1 { "" } else { "s" };
-    format!("{} wants to send {files} file{plural}", from.name())
+    format!("{} wants to send {files} file{plural}", heading_name(from))
 }
 
 /// Shown while the sender compares codes, before anything about the files has arrived.
 pub fn pairing_title(from: &Device) -> String {
-    format!("{} wants to send files", from.name())
+    format!("{} wants to send files", heading_name(from))
+}
+
+/// A new device is called new under the heading, so the heading carries no mark.
+fn heading_name(from: &Device) -> String {
+    if from.new { from.name() } else { from.label() }
 }
 
 pub fn compare_prompt(new: bool) -> &'static str {

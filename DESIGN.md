@@ -218,7 +218,7 @@ Enter invitation opens the centered modal from the Device step. The modal uses t
 
 ### Remembered devices
 
-Linux Settings lists every remembered device with a Forget button; the Device step lists those it can send to. Android lists them all in the collapsed Remembered devices group on Send, each with Forget. A claimed name that nothing has confirmed ends in "(new)".
+Linux Settings lists every remembered device with a Forget button; the Device step lists those it can send to. Android lists them all in the collapsed Remembered devices group on Send, each with Forget. A claimed name that nothing has confirmed ends in "(new)". Devices that share a name also show a short piece of their ID. Long names wrap.
 
 ### Invitation and transfer status
 

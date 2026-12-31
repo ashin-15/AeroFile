@@ -1,7 +1,7 @@
 //! Device names and remembered devices.
 //!
-//! A name is only what a device says about itself, so it stays marked as new until the person
-//! remembers the device. A remembered device keeps the name it was remembered under.
+//! A name is only what a device says about itself, so it stays marked as new until it is stored
+//! with a remembered device, which then keeps it.
 
 use super::*;
 
@@ -16,8 +16,12 @@ pub struct Device {
     pub id: EndpointId,
     /// Absent when the device told us nothing, as older versions do.
     pub name: Option<String>,
-    /// Not remembered here, so nothing confirms the name.
+    /// Not remembered here.
     pub new: bool,
+    /// The name is the one stored with this remembered device.
+    pub confirmed: bool,
+    /// Another remembered device is stored under the same name.
+    pub namesake: bool,
 }
 
 impl Device {
@@ -27,7 +31,12 @@ impl Device {
 
     /// Only a claimed name is marked; an ID claims nothing.
     pub fn label(&self) -> String {
-        marked(self.name(), self.new && self.name.is_some())
+        match &self.name {
+            None => self.name(),
+            Some(_) if !self.confirmed => marked(self.name(), true),
+            Some(_) if self.namesake => told_apart(&self.name(), &self.id.to_string()),
+            Some(_) => self.name(),
+        }
     }
 }
 
@@ -39,6 +48,11 @@ pub struct Remembered {
     pub label: String,
     /// Present for a device this one can send to without discovering it.
     pub route: Option<String>,
+}
+
+/// Devices of one model share a name, so part of the ID tells them apart.
+fn told_apart(label: &str, id: &str) -> String {
+    format!("{label} ({})", id.get(..12).unwrap_or(id))
 }
 
 fn marked(name: String, new: bool) -> String {
@@ -99,13 +113,36 @@ impl Engine {
     pub fn identify(&self, id: EndpointId, claimed: Option<&str>) -> Device {
         let new = !self.trusted(id);
         let stored = if new { None } else { self.stored_name(id) };
+        let confirmed = stored.is_some();
+        let namesake = stored
+            .as_deref()
+            .is_some_and(|name| self.has_namesake(id, name));
         Device {
             id,
             name: stored
                 .or_else(|| claimed.and_then(clean))
                 .or_else(|| self.nearby_name(id)),
             new,
+            confirmed,
+            namesake,
         }
+    }
+
+    fn has_namesake(&self, id: EndpointId, name: &str) -> bool {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM device_names JOIN trusted USING (id)
+                 WHERE name=? AND id<>?)",
+                params![name, id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    pub fn nearby_label(&self, peer: &Peer) -> String {
+        self.identify(peer.addr.id, Some(&peer.name)).label()
     }
 
     /// The recipient shown after an invitation or address is looked up, and the name to keep.
@@ -215,7 +252,7 @@ impl Engine {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        Ok(rows
+        let mut devices: Vec<Remembered> = rows
             .into_iter()
             .map(|(id, name, route)| {
                 let parsed: Option<EndpointId> = id.parse().ok();
@@ -233,7 +270,17 @@ impl Engine {
                     route,
                 }
             })
-            .collect())
+            .collect();
+        let mut seen = std::collections::HashMap::new();
+        for device in &devices {
+            *seen.entry(device.label.clone()).or_insert(0) += 1;
+        }
+        for device in &mut devices {
+            if seen[&device.label] > 1 {
+                device.label = told_apart(&device.label, &device.id);
+            }
+        }
+        Ok(devices)
     }
 }
 
@@ -241,7 +288,7 @@ impl Engine {
 mod tests {
     use super::*;
 
-    // AeroFile plan, piece 3: a lookalike name. A claimed name must not be able to hide its mark.
+    // A claimed name must not be able to hide its mark.
     #[test]
     fn claimed_names_are_one_short_line_without_direction_overrides() {
         assert_eq!(clean("  Pixel\n9 \u{202e}").as_deref(), Some("Pixel 9"));
