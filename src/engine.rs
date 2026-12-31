@@ -234,9 +234,12 @@ impl Engine {
                 Err(error) => return Err(error.into()),
             }
         };
-        // Earlier versions kept every single receive here and never removed any. Nothing writes
-        // it now, so this finds it only once. A failed removal is tried again at the next start.
-        let _ = std::fs::remove_dir_all(root.join("incoming"));
+        // Earlier versions kept every single receive here and never removed any. Recorded so it
+        // runs until it succeeds once: the folder is the person's to save into afterwards.
+        let layout: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if layout == 0 && batch::remove_store(&root.join("incoming")).is_ok() {
+            db.pragma_update(None, "user_version", 1)?;
+        }
         let node = Arc::new(Self {
             ep,
             port,
@@ -440,6 +443,8 @@ impl Engine {
         };
         #[cfg(target_os = "android")]
         crate::platform::job()?;
+        // Before the marker below is refreshed, or an expired store would be revived.
+        self.expire_batches()?;
         // Named by content, so sending the same file again finds the verified ranges.
         let cache = self.root.join(batch::SINGLE_CACHE).join(hash.to_string());
         let incoming = FsStore::load(&cache).await?;
@@ -452,7 +457,7 @@ impl Engine {
         // The receipt is recorded, so nothing reads this copy again. It must not fail a saved
         // transfer: whatever cannot be removed now is left to expiry.
         let _ = shutdown;
-        let _ = tokio::fs::remove_dir_all(cache).await;
+        let _ = batch::remove_single(&cache);
         reply.write_all(b"saved").await?;
         reply.finish()?;
         conn.closed().await;
