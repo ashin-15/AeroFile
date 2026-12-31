@@ -7,6 +7,7 @@ use std::{
 pub(super) const ALPN: &[u8] = b"aerofile/offer/2";
 pub const MAX_FILES: usize = 256;
 const FRAME_LIMIT: usize = 256 * 1024;
+pub(super) const SINGLE_CACHE: &str = "incoming-single";
 const RETENTION: i64 = 7 * 24 * 60 * 60;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -75,9 +76,106 @@ pub(super) fn initialize(db: &Database) -> Result<()> {
     Ok(())
 }
 
+/// A link here would lead a write or a removal outside private storage.
+pub(super) fn linked(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_symlink())
+}
+
+pub(super) fn linked_store(dir: &Path) -> bool {
+    linked(dir)
+        || ["data", "temp", "blobs.db", "last-attempt"]
+            .iter()
+            .any(|name| linked(&dir.join(name)))
+}
+
+/// Every file a transfer was saved to. A person can save into any writable folder, private
+/// storage included, so cleanup never removes one of these.
+pub(super) fn recorded(db: &Database) -> Result<Vec<PathBuf>> {
+    let mut query = db.prepare("SELECT path FROM receipts")?;
+    let paths = query
+        .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(paths)
+}
+
+/// Only a receipt with the same file name is looked up on disk. The rest of the history can
+/// point at slow or unreachable places.
+fn is_recorded(path: &Path, saved: &[PathBuf]) -> bool {
+    let mut same_name = saved
+        .iter()
+        .filter(|saved| saved.file_name() == path.file_name())
+        .peekable();
+    same_name.peek().is_some()
+        && std::fs::canonicalize(path).is_ok_and(|path| {
+            same_name.any(|saved| std::fs::canonicalize(saved).is_ok_and(|saved| saved == path))
+        })
+}
+
+fn remove_private(path: &Path, saved: &[PathBuf]) -> std::io::Result<()> {
+    if is_recorded(path, saved) {
+        return Ok(());
+    }
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Removes the files the blob store in `dir` keeps for `hashes`, then each folder nothing else
+/// is in. Never recursive: whatever the store did not write stays.
+fn remove_store(dir: &Path, hashes: &[Hash], saved: &[PathBuf]) -> std::io::Result<()> {
+    if linked_store(dir) {
+        return Err(std::io::Error::other("Not removing a linked store"));
+    }
+    let data = dir.join("data");
+    for hash in hashes {
+        for kind in ["data", "obao4", "sizes4", "bitfield"] {
+            remove_private(&data.join(format!("{}.{kind}", hash.to_hex())), saved)?;
+        }
+    }
+    remove_private(&dir.join("blobs.db"), saved)?;
+    for folder in [data, dir.join("temp"), dir.to_owned()] {
+        let _ = std::fs::remove_dir(folder);
+    }
+    Ok(())
+}
+
+/// A single receive's store is named by the only hash it holds. Anything else is not ours.
+pub(super) fn remove_single(dir: &Path, saved: &[PathBuf]) -> std::io::Result<()> {
+    let name = dir.file_name().and_then(|name| name.to_str());
+    let Some(hash) = name.and_then(|name| {
+        name.parse::<Hash>()
+            .ok()
+            .filter(|hash| hash.to_hex() == name)
+    }) else {
+        return Ok(());
+    };
+    if linked_store(dir) {
+        return Err(std::io::Error::other("Not removing a linked store"));
+    }
+    remove_private(&dir.join("last-attempt"), saved)?;
+    remove_store(dir, &[hash], saved)
+}
+
+/// The store earlier versions shared between single receives. It lists what it holds.
+pub(super) async fn remove_shared_store(dir: &Path, saved: &[PathBuf]) -> Result<()> {
+    ensure!(!linked_store(dir), "Not removing a linked store");
+    let hashes = if dir.join("blobs.db").is_file() {
+        let store = FsStore::load(dir).await?;
+        let hashes = store.blobs().list().hashes().await;
+        store.shutdown().await?;
+        hashes?
+    } else {
+        Vec::new()
+    };
+    Ok(remove_store(dir, &hashes, saved)?)
+}
+
 impl View {
     pub fn remove_file(&mut self, path: &Path) {
         self.files.retain(|file| file.path != path);
+        self.release_unused(&[path.to_owned()]);
     }
 }
 
@@ -369,10 +467,14 @@ impl Engine {
         }
         self.clean_batch_cache("incoming-batches")?;
         self.clean_batch_cache("outgoing")?;
+        self.clean_batch_cache(SINGLE_CACHE)?;
         Ok(())
     }
 
     fn clean_batch_cache(&self, name: &str) -> Result<()> {
+        if linked(&self.root.join(name)) {
+            return Ok(());
+        }
         let dirs = match std::fs::read_dir(self.root.join(name)) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -404,7 +506,13 @@ impl Engine {
                         continue;
                     }
                 }
-                let _ = std::fs::remove_dir_all(entry.path());
+                let _ = if name == SINGLE_CACHE {
+                    // Its own statement, so the database is unlocked before any file is touched.
+                    let saved = recorded(&self.db.lock().unwrap())?;
+                    remove_single(&entry.path(), &saved)
+                } else {
+                    std::fs::remove_dir_all(entry.path())
+                };
             }
         }
         Ok(())
@@ -657,6 +765,10 @@ impl Engine {
             .root
             .join("incoming-batches")
             .join(format!("{peer_text}-{}", manifest.id));
+        ensure!(
+            !linked_store(&cache) && !linked(&self.root.join("incoming-batches")),
+            "AeroFile's private storage is linked elsewhere"
+        );
         let incoming = FsStore::load(&cache).await?;
         tokio::fs::write(cache.join("last-attempt"), now().to_string()).await?;
         let mut saved = 0;
@@ -1073,8 +1185,6 @@ mod tests {
             assert_eq!(source.metadata()?.len(), target.metadata()?.len());
         }
         tokio::join!(sender.ep.close(), receiver.ep.close());
-        sender.incoming.shutdown().await?;
-        receiver.incoming.shutdown().await?;
         Ok(elapsed)
     }
 
@@ -1122,13 +1232,11 @@ mod tests {
         let original = std::fs::metadata(&first_target)?;
         // The file exists, but the receipt transaction did not run before the crash.
         tokio::join!(sender.ep.close(), receiver.ep.close());
-        sender.incoming.shutdown().await?;
-        receiver.incoming.shutdown().await?;
         drop(sender);
         drop(receiver);
 
         let sender = endpoint(sender_root).await?;
-        let receiver = endpoint(receiver_root).await?;
+        let receiver = endpoint(receiver_root.clone()).await?;
         assert_eq!(receiver.ep.id(), receiver_id);
         receiver.receiving.store(true, Ordering::Release);
         let address = format!("127.0.0.1:{}", receiver.port).parse()?;
@@ -1139,6 +1247,25 @@ mod tests {
                 addr: EndpointAddr::new(receiver_id).with_ip_addr(address),
             },
         );
+        // A linked marker would have the receiver overwrite whatever it points at.
+        let cache = receiver_root
+            .join("incoming-batches")
+            .join(format!("{peer}-{id}"));
+        let outside = root.path().join("outside");
+        std::fs::write(&outside, b"not ours")?;
+        std::fs::create_dir_all(&cache)?;
+        std::os::unix::fs::symlink(&outside, cache.join("last-attempt"))?;
+        let refused = timeout(Duration::from_secs(20), sender.resume_batch(id.clone())).await?;
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read(&outside)?, b"not ours");
+        std::fs::remove_file(cache.join("last-attempt"))?;
+        timeout(Duration::from_secs(10), async {
+            while receiver.slot.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
         timeout(Duration::from_secs(20), sender.resume_batch(id)).await??;
         use std::os::unix::fs::MetadataExt;
         assert_eq!(original.ino(), std::fs::metadata(first_target)?.ino());
@@ -1147,6 +1274,312 @@ mod tests {
         assert!(receiver.view.lock().unwrap().request.is_none());
         assert!(sender.view.lock().unwrap().resumable.is_empty());
         tokio::join!(sender.ep.close(), receiver.ep.close());
+        Ok(())
+    }
+
+    /// Sends one file and returns the content bytes the recipient asked for. With `interrupt`,
+    /// the receiver is paused after that many verified windows and then stopped, and the second
+    /// value is how far it had got.
+    async fn send_one(
+        sender: &Arc<Engine>,
+        receiver: &Arc<Engine>,
+        source: &Path,
+        target: &Path,
+        interrupt: Option<u64>,
+    ) -> Result<(Option<u64>, u64)> {
+        let addr = resolve(&format!("127.0.0.1:{}", receiver.port)).await?;
+        timeout(Duration::from_secs(10), async {
+            while receiver.slot.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        receiver.meter.send_replace(interrupt == Some(0));
+        let send = tokio::spawn({
+            let sender = sender.clone();
+            let source = source.to_owned();
+            async move {
+                sender
+                    .send_file(Target::Address(addr), &source, false)
+                    .await
+            }
+        });
+        let request = pending_request(receiver).await?;
+        request.answer.send(Some(target.to_owned())).unwrap();
+        let mut reached = 0;
+        if let Some(windows) = interrupt {
+            let done = |view: &View| view.transfer.as_ref().map_or(0, |transfer| transfer.done);
+            if windows > 0 {
+                timeout(Duration::from_secs(20), async {
+                    loop {
+                        {
+                            // Holding the view stops the receiver before its next window.
+                            let view = receiver.view.lock().unwrap();
+                            if done(&view) >= windows * WINDOW {
+                                receiver.meter.send_replace(true);
+                                break;
+                            }
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await?;
+            }
+            reached = timeout(Duration::from_secs(20), async {
+                loop {
+                    {
+                        let view = receiver.view.lock().unwrap();
+                        if view.transfer.as_ref().map(|transfer| &transfer.phase)
+                            == Some(&Phase::Paused)
+                        {
+                            return done(&view);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await?;
+            receiver.stop();
+        }
+        let sent = timeout(Duration::from_secs(30), send).await??;
+        Ok((sent.ok(), reached))
+    }
+
+    fn stores(state: &Path) -> Result<Vec<String>> {
+        let mut names = std::fs::read_dir(state.join(SINGLE_CACHE))?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+
+    fn age_store(state: &Path, store: &str, days: u64) -> Result<()> {
+        std::fs::File::options()
+            .write(true)
+            .open(state.join(SINGLE_CACHE).join(store).join("last-attempt"))?
+            .set_modified(SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60))?;
+        Ok(())
+    }
+
+    // The old shared store is removed once, and no saved file is lost with it, wherever the
+    // person saved it and whatever they named it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn old_shared_store_is_removed_once_without_saved_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("receiver");
+        let old = state.join("incoming");
+        std::fs::create_dir_all(&old)?;
+        let [large, small] = [("large", 100_000), ("small", 8)].map(|(name, size)| {
+            let path = root.path().join(name);
+            std::fs::write(&path, vec![7; size]).map(|()| path)
+        });
+        let store = FsStore::load(&old).await?;
+        let large = store.add_path(large?).await?.hash;
+        // Small content stays in the database, so these names are free to save under.
+        let small = store.add_path(small?).await?.hash;
+        store.shutdown().await?;
+        let owned = old.join("data").join(format!("{}.data", large.to_hex()));
+        assert!(owned.is_file());
+        let received = old.join("data").join(format!("{}.data", small.to_hex()));
+        let similar = old.join("data").join(format!("{}.data", "a".repeat(32)));
+        for path in [&received, &similar] {
+            std::fs::write(path, b"saved by the person")?;
+        }
+        let db = Database::open(state.join("aerofile.db"))?;
+        db.execute_batch(
+            "CREATE TABLE receipts (id INTEGER PRIMARY KEY, peer TEXT, name TEXT, hash TEXT, path TEXT);",
+        )?;
+        db.execute("INSERT INTO receipts(path) VALUES(?)", [received.to_str()])?;
+        drop(db);
+
+        let receiver = endpoint(state.clone()).await?;
+        assert!(!owned.exists());
+        assert!(!old.join("blobs.db").exists());
+        for path in [&received, &similar] {
+            assert_eq!(std::fs::read(path)?, b"saved by the person");
+        }
+        receiver.ep.close().await;
+        drop(receiver);
+
+        std::fs::write(old.join("blobs.db"), b"saved there later")?;
+        let receiver = endpoint(state.clone()).await?;
+        assert_eq!(std::fs::read(old.join("blobs.db"))?, b"saved there later");
+        receiver.ep.close().await;
+        Ok(())
+    }
+
+    // Cleanup leaves what it did not write: folders that are not a receive's store, saved files,
+    // and anything reached through a link.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cleanup_stays_inside_its_own_stores() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("receiver");
+        let outside = root.path().join("outside");
+        let singles = state.join(SINGLE_CACHE);
+        let source = root.path().join("source");
+        std::fs::write(&source, vec![3; 100_000])?;
+        let [linked_root, linked_data, holds_saved, sent] =
+            [&b"root"[..], b"data", b"saved", &std::fs::read(&source)?]
+                .map(|content| Hash::new(content).to_hex());
+
+        // The shared store's data folder has been moved elsewhere and linked back.
+        let old = state.join("incoming");
+        let store = FsStore::load(&old).await?;
+        let shared = store.add_path(&source).await?.hash.to_hex();
+        store.shutdown().await?;
+        std::fs::create_dir_all(&outside)?;
+        std::fs::rename(old.join("data"), outside.join("shared"))?;
+        std::os::unix::fs::symlink(outside.join("shared"), old.join("data"))?;
+
+        let mine = singles.join("mine");
+        let through_data = singles.join(&linked_data);
+        let saved_in = singles.join(&holds_saved).join("data");
+        for folder in [&mine, &through_data, &saved_in] {
+            std::fs::create_dir_all(folder)?;
+        }
+        std::os::unix::fs::symlink(&outside, singles.join(&linked_root))?;
+        std::os::unix::fs::symlink(&outside, through_data.join("data"))?;
+        std::os::unix::fs::symlink(&outside, singles.join(&sent))?;
+        let saved = saved_in.join(format!("{holds_saved}.sizes4"));
+        let kept = [
+            mine.join("blobs.db"),
+            mine.join("last-attempt"),
+            saved.clone(),
+            outside.join("blobs.db"),
+            outside.join("last-attempt"),
+            outside.join(format!("{linked_data}.data")),
+            outside.join("shared").join(format!("{shared}.data")),
+        ];
+        for path in &kept[..6] {
+            std::fs::write(path, b"not ours")?;
+        }
+        let contents = kept
+            .iter()
+            .map(std::fs::read)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        for folder in [&mine, &through_data, &singles.join(&holds_saved), &outside] {
+            std::fs::write(folder.join("last-attempt"), b"not ours")?;
+            std::fs::File::options()
+                .write(true)
+                .open(folder.join("last-attempt"))?
+                .set_modified(SystemTime::UNIX_EPOCH)?;
+        }
+        let db = Database::open(state.join("aerofile.db"))?;
+        db.execute_batch(
+            "CREATE TABLE receipts (id INTEGER PRIMARY KEY, peer TEXT, name TEXT, hash TEXT, path TEXT);",
+        )?;
+        db.execute("INSERT INTO receipts(path) VALUES(?)", [saved.to_str()])?;
+        drop(db);
+
+        let sender = endpoint(root.path().join("sender")).await?;
+        let receiver = endpoint(state).await?;
+        receiver.receiving.store(true, Ordering::Release);
+        let target = root.path().join("target");
+        let refused = send_one(&sender, &receiver, &source, &target, None).await;
+        assert_eq!(refused?.0, None);
+        assert!(!target.exists());
+        for (path, content) in kept.iter().zip(contents) {
+            assert_eq!(std::fs::read(path)?, content, "{}", path.display());
+        }
+
+        // A store whose marker is a link: writing it would create the file it points at.
+        let other_source = root.path().join("other-source");
+        std::fs::write(&other_source, b"another file")?;
+        let marked = singles.join(Hash::new(b"another file").to_hex());
+        let absent = outside.join("absent");
+        std::fs::create_dir_all(&marked)?;
+        std::os::unix::fs::symlink(&absent, marked.join("last-attempt"))?;
+        let refused = send_one(&sender, &receiver, &other_source, &target, None).await;
+        assert_eq!(refused?.0, None);
+        assert!(!absent.exists());
+        assert!(!target.exists());
+        tokio::join!(sender.ep.close(), receiver.ep.close());
+
+        // The whole folder of single stores is a link.
+        let elsewhere = root.path().join("elsewhere");
+        let expired = elsewhere.join(&linked_root);
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&expired)?;
+        std::fs::create_dir_all(&other)?;
+        std::os::unix::fs::symlink(&elsewhere, other.join(SINGLE_CACHE))?;
+        std::fs::write(expired.join("blobs.db"), b"not ours")?;
+        std::fs::write(expired.join("last-attempt"), b"not ours")?;
+        std::fs::File::options()
+            .write(true)
+            .open(expired.join("last-attempt"))?
+            .set_modified(SystemTime::UNIX_EPOCH)?;
+        let receiver = endpoint(other).await?;
+        assert_eq!(std::fs::read(expired.join("blobs.db"))?, b"not ours");
+        receiver.ep.close().await;
+        Ok(())
+    }
+
+    // A single receive leaves no private copy once saved, an
+    // unfinished one resumes and expires after seven days, and the sender's file is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_receive_keeps_a_private_copy_only_while_unfinished() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("receiver");
+        let sender = endpoint(root.path().join("sender")).await?;
+        let receiver = endpoint(state.clone()).await?;
+        receiver.receiving.store(true, Ordering::Release);
+
+        let [saved, recent, stale] = ["saved", "recent", "stale"].map(|name| {
+            let path = root.path().join(name);
+            let bytes: Vec<u8> = name.bytes().cycle().take(32 * WINDOW as usize).collect();
+            std::fs::write(&path, bytes).map(|()| path)
+        });
+        let (saved, recent, stale) = (saved?, recent?, stale?);
+        let target = root.path().join("target");
+
+        let (sent, reached) = send_one(&sender, &receiver, &saved, &target, Some(2)).await?;
+        assert_eq!(sent, None);
+        assert!((2 * WINDOW..32 * WINDOW).contains(&reached));
+        assert_eq!(stores(&state)?.len(), 1);
+        let (sent, _) = send_one(&sender, &receiver, &saved, &target, None).await?;
+        assert_eq!(sent, Some(32 * WINDOW - reached));
+        assert_eq!(stores(&state)?, Vec::<String>::new());
+        assert_eq!(std::fs::read(&target)?, std::fs::read(&saved)?);
+
+        sender.add_files(vec![saved.clone()], 0);
+        let listed = sender.view.lock().unwrap().files[0].path.clone();
+        let listed_target = root.path().join("listed-target");
+        let addr = resolve(&format!("127.0.0.1:{}", receiver.port)).await?;
+        let send = tokio::spawn({
+            let sender = sender.clone();
+            let listed = listed.clone();
+            async move { sender.send_selection(addr, vec![listed], false).await }
+        });
+        pending_request(&receiver)
+            .await?
+            .answer
+            .send(Some(listed_target))
+            .unwrap();
+        timeout(Duration::from_secs(30), send).await???;
+        // The row leaves the list after the verified save; the person's own file stays.
+        assert!(sender.view.lock().unwrap().files.is_empty());
+        assert!(saved.exists());
+
+        let (again, unused) = (root.path().join("again"), root.path().join("unused"));
+        let recent_store = Hash::new(std::fs::read(&recent)?).to_string();
+        let stale_store = Hash::new(std::fs::read(&stale)?).to_string();
+        for (source, windows) in [(&stale, 2), (&recent, 0)] {
+            send_one(&sender, &receiver, source, &unused, Some(windows)).await?;
+        }
+        age_store(&state, &recent_store, 6)?;
+        age_store(&state, &stale_store, 8)?;
+        // No restart: the next receive sweeps first, so nothing of the expired store is reused.
+        let (sent, _) = send_one(&sender, &receiver, &stale, &again, None).await?;
+        assert_eq!(sent, Some(32 * WINDOW));
+        assert_eq!(stores(&state)?, std::slice::from_ref(&recent_store));
+        send_one(&sender, &receiver, &stale, &unused, Some(0)).await?;
+        age_store(&state, &stale_store, 8)?;
+        tokio::join!(sender.ep.close(), receiver.ep.close());
+        drop(receiver);
+        let receiver = endpoint(state.clone()).await?;
+        assert_eq!(stores(&state)?, [recent_store]);
+        assert_eq!(std::fs::read(&target)?, std::fs::read(&saved)?);
+        receiver.ep.close().await;
         Ok(())
     }
 }

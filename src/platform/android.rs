@@ -92,6 +92,14 @@ pub fn root() -> Result<PathBuf> {
 pub fn staging_dir(_: &Path, root: &Path) -> Result<tempfile::TempDir> {
     Ok(tempfile::tempdir_in(root)?)
 }
+/// Every selected path is a copy `MainActivity.stage` made, alone in a `source-` folder.
+pub fn release_source(path: &Path) {
+    // Non-recursive on purpose. A copy that stays behind is swept at the next start.
+    let _ = std::fs::remove_file(path);
+    if let Some(folder) = path.parent() {
+        let _ = std::fs::remove_dir(folder);
+    }
+}
 pub fn publish(source: &Path, target: &Path) -> Result<()> {
     ensure!(
         call("saveVerified", &serde_json::to_string(&(source, target))?,)? == "saved",

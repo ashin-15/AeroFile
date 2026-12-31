@@ -41,6 +41,7 @@ import java.util.concurrent.Executors
 class MainActivity : NativeActivity() {
     companion object {
         init { System.loadLibrary("aerofile") }
+        private var sweptSources = false
     }
     private external fun event(kind: String, value: String)
     private val nsd by lazy { getSystemService(NsdManager::class.java) }
@@ -72,6 +73,15 @@ class MainActivity : NativeActivity() {
     }
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        // A new process has an empty selection, so no copy from an earlier one is in use.
+        // Once per process, so a second onCreate in the same one cannot sweep copies in use.
+        // Queued here so it runs before anything stage() copies.
+        if (!sweptSources) {
+            sweptSources = true
+            sources.execute {
+                cacheDir.listFiles { file -> file.name.startsWith("source-") }?.forEach { it.deleteRecursively() }
+            }
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.decorView.setOnApplyWindowInsetsListener { view, insets ->

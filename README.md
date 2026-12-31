@@ -108,7 +108,8 @@ Run `./android/build-apk.sh --pilot` to build `android/app/build/outputs/apk/pil
 - A LAN invitation needs a network that allows the devices to talk directly. A guest network with client isolation may require the relay.
 - Android pauses at a transfer window boundary when it detects a metered network. The user can continue on mobile data or wait for an unmetered network.
 - If AeroFile could not reach the recipient, turn receiving on there and select **Try again**, or **Choose another device**. Your files stay selected.
-- After an interrupted single-file transfer, send and accept the same file again to reuse verified ranges. For a batch, use **Resume** in Transfers. Pending batch data is retained for seven days.
+- After an interrupted single-file transfer, send and accept the same file again to reuse verified ranges. For a batch, use **Resume** in Transfers. Unfinished received files and pending batch data are kept for seven days.
+- The receiving device deletes its private transfer copy once a file is saved. Android also deletes its copy of a picked or shared file once it is off the list and no send or **Try again** still needs it, and at the next app start.
 - Linux saves to an unused filename in a destination that supports hard links. Android saves through the system document picker.
 
 Linux listens on TCP and UDP port 41735 by default. Override it with `AEROFILE_PORT` when running a second instance; it also needs its own `XDG_DATA_HOME`. If your Linux firewall blocks incoming connections, allow this port from the other device or your trusted LAN. TCP serves manual address lookup and UDP carries the direct connection.

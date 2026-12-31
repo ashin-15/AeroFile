@@ -67,6 +67,8 @@ pub struct View {
     pub request: Option<Request>,
     pub code: String,
     pub files: Vec<SelectedFile>,
+    /// Sources of the send in flight. Their private copies must outlive a Remove until it ends.
+    sending: Vec<PathBuf>,
     pub selection_notice: String,
     pub resumable: Vec<(String, String)>,
     #[cfg(target_os = "android")]
@@ -87,7 +89,6 @@ pub struct Engine {
     pub slot: Semaphore,
     pub port: u16,
     root: PathBuf,
-    incoming: FsStore,
     meter: watch::Sender<bool>,
     consent: tokio::sync::Notify,
     stop: watch::Sender<Option<Stop>>,
@@ -233,7 +234,16 @@ impl Engine {
                 Err(error) => return Err(error.into()),
             }
         };
-        let incoming = FsStore::load(root.join("incoming")).await?;
+        // Earlier versions kept every single receive here and never removed any. Recorded so it
+        // runs until it succeeds once: the folder is the person's to save into afterwards.
+        let layout: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if layout == 0
+            && batch::remove_shared_store(&root.join("incoming"), &batch::recorded(&db)?)
+                .await
+                .is_ok()
+        {
+            db.pragma_update(None, "user_version", 1)?;
+        }
         let node = Arc::new(Self {
             ep,
             port,
@@ -242,7 +252,6 @@ impl Engine {
             receiving: AtomicBool::new(false),
             slot: Semaphore::new(1),
             root,
-            incoming,
             meter: watch::channel(false).0,
             consent: Default::default(),
             stop: watch::channel(None).0,
@@ -318,8 +327,10 @@ impl Engine {
             })
             .collect();
         // The receiver is shown the code, not a name the sender claims for itself.
-        self.view.lock().unwrap().transfer =
-            Some(Transfer::new(Direction::Receive, short_id(peer), files));
+        self.view
+            .lock()
+            .unwrap()
+            .show(Transfer::new(Direction::Receive, short_id(peer), files));
     }
     #[cfg(target_os = "android")]
     pub fn metering(&self, value: bool) {
@@ -436,17 +447,46 @@ impl Engine {
         };
         #[cfg(target_os = "android")]
         crate::platform::job()?;
-        self.download(&conn, peer, hash, size, path, &mut reply)
-            .await
+        // Before the marker below is refreshed, or an expired store would be revived.
+        self.expire_batches()?;
+        // Named by content, so sending the same file again finds the verified ranges.
+        let cache = self.root.join(batch::SINGLE_CACHE).join(hash.to_string());
+        ensure!(
+            !batch::linked_store(&cache) && !batch::linked(&self.root.join(batch::SINGLE_CACHE)),
+            "AeroFile's private storage is linked elsewhere"
+        );
+        let incoming = FsStore::load(&cache).await?;
+        // Appending writes nothing over a file that is already there.
+        std::fs::File::options()
+            .append(true)
+            .create(true)
+            .open(cache.join("last-attempt"))?
+            .set_modified(std::time::SystemTime::now())?;
+        let result = self
+            .download(&conn, &incoming, peer, hash, size, path)
+            .await;
+        let shutdown = incoming.shutdown().await;
+        result?;
+        // The receipt is recorded, so nothing reads this copy again. It must not fail a saved
+        // transfer: whatever cannot be removed now is left to expiry.
+        let _ = shutdown;
+        let saved = batch::recorded(&self.db.lock().unwrap());
+        if let Ok(saved) = saved {
+            let _ = batch::remove_single(&cache, &saved);
+        }
+        reply.write_all(b"saved").await?;
+        reply.finish()?;
+        conn.closed().await;
+        Ok(())
     }
     async fn download(
         &self,
         conn: &Connection,
+        incoming: &FsStore,
         peer: EndpointId,
         hash: Hash,
         size: u64,
         path: PathBuf,
-        reply: &mut iroh::endpoint::SendStream,
     ) -> Result<()> {
         let mut allowed = false;
         self.phase(Phase::Transferring);
@@ -467,11 +507,11 @@ impl Engine {
                     ChunkRanges::from(ChunkNum(offset / 1024)..ChunkNum(end.div_ceil(1024))),
                 )
             };
-            let local = self.incoming.remote().local_for_request(request).await?;
+            let local = incoming.remote().local_for_request(request).await?;
             let mut moved = 0;
             if !local.is_complete() {
                 tokio::select! {
-                    result = self.incoming.remote().execute_get(conn.clone(), local.missing()) => { result?; }
+                    result = incoming.remote().execute_get(conn.clone(), local.missing()) => { result?; }
                     _ = self.stopped() => bail!("Transfer stopped"),
                 }
                 moved = end - offset;
@@ -481,7 +521,7 @@ impl Engine {
         let temp = crate::platform::staging_dir(&path, &self.root)?;
         let verified = temp.path().join("verified");
         tokio::select! {
-            result = self.incoming.export(hash, &verified) => { result?; }
+            result = incoming.export(hash, &verified) => { result?; }
             _ = self.stopped() => bail!("Transfer stopped"),
         }
         ensure!(
@@ -500,9 +540,6 @@ impl Engine {
         )?;
         self.view.lock().unwrap().completed = Some(path);
         self.saved();
-        reply.write_all(b"saved").await?;
-        reply.finish()?;
-        conn.closed().await;
         Ok(())
     }
     #[cfg(test)]
@@ -531,7 +568,7 @@ impl Engine {
                 #[cfg(target_os = "android")]
                 crate::platform::job()?;
                 match paths.as_slice() {
-                    [path] => self.send_file(target, path, verify).await,
+                    [path] => self.send_file(target, path, verify).await.map(drop),
                     _ => self.prepare_batch(target, device, paths, verify).await,
                 }
             }
@@ -572,8 +609,9 @@ impl Engine {
             _ = conn.closed() => false,
         })
     }
-    async fn send_file(&self, target: Target, path: &Path, manual_address: bool) -> Result<()> {
+    async fn send_file(&self, target: Target, path: &Path, manual_address: bool) -> Result<u64> {
         let mut allowed = false;
+        let mut asked = 0;
         let scratch = tempfile::tempdir_in(&self.root)?;
         let store = FsStore::load(scratch.path()).await?;
         let tag = store.add_path(path).await?;
@@ -617,6 +655,7 @@ impl Engine {
                     bail!("Unexpected file request")
                 };
                 let (bytes, end) = requested_bytes(&req, &offer)?;
+                asked += bytes.min(end);
                 tokio::select! {
                     result = self.network_gate(&mut allowed) => result?,
                     _ = conn.closed() => bail!("Recipient disconnected"),
@@ -635,7 +674,8 @@ impl Engine {
         }
         conn.close(0u32.into(), b"finished");
         store.shutdown().await?;
-        Ok(())
+        // Content bytes the recipient asked for: less than the file when it resumed.
+        Ok(asked)
     }
 }
 /// Returns the size of a requested window and the file offset where it ends.

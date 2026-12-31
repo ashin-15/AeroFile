@@ -51,6 +51,8 @@ pub fn publish(source: &Path, target: &Path) -> Result<()> {
     std::fs::hard_link(source, target).context("Choose an unused filename in a writable folder")?;
     Ok(())
 }
+/// A Linux selection is the person's own file: nothing may delete it.
+pub fn release_source(_: &Path) {}
 pub fn pick_file(n: &Arc<Engine>) -> JoinHandle<()> {
     let node = n.clone();
     thread::spawn(move || {

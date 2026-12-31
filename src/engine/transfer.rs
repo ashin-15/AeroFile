@@ -169,6 +169,41 @@ pub(super) struct Sources {
     pub files: Vec<Item>,
 }
 
+impl View {
+    /// Deletes the private copies among `paths` that nothing can read any more: not selected, not
+    /// being sent, and not kept for the "Try again" a stopped or failed send offers.
+    pub(super) fn release_unused(&self, paths: &[PathBuf]) {
+        let retry = match &self.transfer {
+            Some(Transfer {
+                phase: Phase::Stopped | Phase::Failed(_),
+                retry: Some(Job::Send { paths, .. }),
+                ..
+            }) => paths.as_slice(),
+            _ => &[],
+        };
+        for path in paths {
+            if !self.files.iter().any(|file| file.path == *path)
+                && !self.sending.contains(path)
+                && !retry.contains(path)
+            {
+                crate::platform::release_source(path);
+            }
+        }
+    }
+
+    /// Replaces the transfer on screen.
+    pub(super) fn show(&mut self, transfer: Transfer) {
+        let previous = self.transfer.replace(transfer);
+        if let Some(Transfer {
+            retry: Some(Job::Send { paths, .. }),
+            ..
+        }) = previous
+        {
+            self.release_unused(&paths);
+        }
+    }
+}
+
 /// Files added while sending stay selected, as does one whose size has since changed.
 fn deselect(files: &mut Vec<SelectedFile>, sent: &[Item]) {
     files.retain(|selected| {
@@ -366,17 +401,43 @@ impl Engine {
                 transfer
             }
         };
-        self.view.lock().unwrap().transfer = Some(transfer);
+        let sources = self.job_sources(job);
+        let mut view = self.view.lock().unwrap();
+        // Set first: a retried file may no longer be listed, and must survive this replacement.
+        view.sending = sources;
+        view.show(transfer);
+        drop(view);
         Ok(slot)
     }
 
+    /// The selected files a job reads.
+    fn job_sources(&self, job: &Job) -> Vec<PathBuf> {
+        match job {
+            Job::Send { paths, .. } => paths.clone(),
+            Job::Resume(id) => self
+                .batch_sources(id)
+                .files
+                .into_iter()
+                .filter_map(|file| file.path)
+                .collect(),
+        }
+    }
+
     pub(super) async fn run(&self, slot: Slot, job: Job) -> Result<()> {
+        // Taken before the job runs: each confirmed batch file forgets its path.
+        let sources = self.view.lock().unwrap().sending.clone();
         let result = tokio::select! {
             biased;
             _ = self.stopped() => Err(anyhow::anyhow!("Transfer stopped")),
             result = self.execute(job) => result,
         };
         self.finish(&result);
+        {
+            // The job's stores are closed by now, so a saved file's copy has no reader left.
+            let mut view = self.view.lock().unwrap();
+            view.sending.clear();
+            view.release_unused(&sources);
+        }
         drop(slot);
         result
     }
