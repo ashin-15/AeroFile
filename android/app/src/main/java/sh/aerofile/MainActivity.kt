@@ -74,8 +74,8 @@ class MainActivity : NativeActivity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         // A new process has an empty selection, so no copy from an earlier one is in use.
-        // Once per process, because a recreated Activity keeps the selection. Queued here so it
-        // runs before anything stage() copies.
+        // Once per process, so a second onCreate in the same one cannot sweep copies in use.
+        // Queued here so it runs before anything stage() copies.
         if (!sweptSources) {
             sweptSources = true
             sources.execute {
