@@ -961,9 +961,6 @@ impl eframe::App for App {
                         self.page = Page::Transfers;
                     }
                 }
-                if self.opened_files_waiting {
-                    muted(ui, "The files you opened are waiting in Send.");
-                }
                 let page = self.page;
                 let width = ui
                     .available_width()
@@ -990,6 +987,9 @@ impl eframe::App for App {
                                 } else {
                                     20.
                                 };
+                                if self.opened_files_waiting {
+                                    muted(ui, "The files you opened are waiting in Send.");
+                                }
                                 match page {
                                     Page::Send => self.send_page(ui, &state, &node),
                                     Page::Receive => self.receive_page(ui, &state, &node),
